@@ -218,4 +218,4 @@ POSIX pseudo-terminal.
 
 ## License
 
-MIT, see LICENSE.
+MIT, see [LICENSE](LICENSE).
