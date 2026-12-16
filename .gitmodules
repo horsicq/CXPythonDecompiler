@@ -1,0 +1,18 @@
+[submodule "dep/xxfclib"]
+	path = dep/xxfclib
+	url = https://github.com/horsicq/xxfclib.git
+[submodule "dep/xxbyte"]
+	path = dep/xxbyte
+	url = https://github.com/horsicq/xxbyte.git
+[submodule "dep/xxdecompiler"]
+	path = dep/xxdecompiler
+	url = https://github.com/horsicq/xxdecompiler.git
+[submodule "dep/xxdemangle"]
+	path = dep/xxdemangle
+	url = https://github.com/horsicq/xxdemangle.git
+[submodule "dep/xxsymbols"]
+	path = dep/xxsymbols
+	url = https://github.com/horsicq/xxsymbols.git
+[submodule "dep/xxwidgets"]
+	path = dep/xxwidgets
+	url = https://github.com/horsicq/xxwidgets.git
