@@ -28,39 +28,6 @@ set(XXDECOMPILER_XXBYTE_SOURCE_DIR "${_cxpd_dependencies}/xxbyte" CACHE PATH "xx
 set(XXWIDGETS_SOURCE_DIR "${_cxpd_dependencies}/xxwidgets" CACHE PATH "xxwidgets checkout")
 set(XXFCLIB_SOURCE_DIR "${XXDECOMPILER_XXFCLIB_SOURCE_DIR}" CACHE PATH "xxfclib checkout shared by xxdecompiler and xxwidgets")
 set(XXSYMBOLS_SOURCE_DIR "${_cxpd_dependencies}/xxsymbols" CACHE PATH "xxsymbols checkout (.pyc symbols and lines)")
-# xxfclib sources (relative to xxfclib) of the readers xxsymbols' query module
-# links, found by linking; the bytecode profile has none of them.
-set(CXPYTHONDECOMPILER_XXSYMBOLS_XXFC_SOURCES
-    src/algo/zstd/xx_zstd.c
-    src/algo/zstd/xx_zstd_dec.c
-    src/algo/entropy/xx_entropy.c
-    src/algo/entropy/platforms/xx_entropy_sse2.c
-    src/algo/entropy/platforms/xx_entropy_avx2.c
-    src/algo/entropy/platforms/xx_entropy_neon.c
-    src/buf/xx_buf_text.c
-    src/json/xx_json_writer.c
-    src/list/xx_u64_set.c
-    src/memory/xx_arena.c
-    src/memory/xx_mem_array.c
-    src/formats/executable/dwarf/xx_dwarf.c
-    src/formats/executable/dwarf/xx_dwarf_loclists.c
-    src/formats/executable/dwarf/xx_query_cfi.c
-    src/formats/executable/dwarf/xx_query_ranges.c
-    src/formats/executable/elf/xx_query_debuglink.c
-    src/formats/executable/elf/xx_query_elf_symbols.c
-    src/formats/executable/macho/xx_query_macho_symbols.c
-    src/formats/executable/macho/xx_query_uuid.c
-    src/formats/executable/microsoft_pdb/xx_microsoft_pdb.c
-    src/formats/executable/microsoft_pdb/xx_microsoft_pdb_decode.c
-    src/formats/executable/microsoft_pdb/xx_microsoft_pdb_portable.c
-    src/formats/executable/microsoft_pdb/xx_microsoft_pdb_dump.c
-    src/formats/executable/microsoft_pdb/xx_microsoft_pdb_lines.c
-    src/formats/executable/microsoft_pdb/xx_microsoft_pdb_names.c
-    src/formats/executable/microsoft_pdb/xx_microsoft_pdb_portable_dump.c
-    src/formats/executable/microsoft_pdb/xx_microsoft_pdb_srcs.c
-    src/formats/executable/microsoft_pdb/xx_microsoft_pdb_syms.c
-    src/formats/executable/microsoft_pdb/xx_query_portable.c
-    src/formats/executable/pe/xx_query_pe_unwind.c)
 
 # xxdecompiler: only the CPython backend; it brings xxbyte (CPython decoder)
 # and the static "bytecode" profile of xxfclib.
@@ -86,12 +53,14 @@ if(NOT TARGET xxdecompiler::xxdecompiler)
             list(APPEND XXFC_EMUL_WIDGET_SOURCES src/threads/platforms/xx_threads_posix.c)
         endif()
     endif()
-    # xxsymbols (below) is used only through its .pyc provider, but its query
-    # module links every native provider (PDB, DWARF, ELF/COFF/Mach-O symbol
-    # tables, PE unwind): the focused profile takes those readers through the
-    # same hook. See cxpythondecompiler_xxsymbols_shim.c for the one function
-    # this list deliberately leaves out.
-    list(APPEND XXFC_EMUL_WIDGET_SOURCES ${CXPYTHONDECOMPILER_XXSYMBOLS_XXFC_SOURCES})
+    # xxsymbols: PYTHON-only (below); its core needs the arena, growable arrays and threads.
+    list(APPEND XXFC_EMUL_WIDGET_SOURCES src/memory/xx_arena.c src/memory/xx_mem_array.c src/threads/xx_threads.c)
+    if(WIN32)
+        list(APPEND XXFC_EMUL_WIDGET_SOURCES src/threads/platforms/xx_threads_windows.c)
+    else()
+        list(APPEND XXFC_EMUL_WIDGET_SOURCES src/threads/platforms/xx_threads_posix.c)
+    endif()
+    list(REMOVE_DUPLICATES XXFC_EMUL_WIDGET_SOURCES)
     if(NOT TARGET xxfclib::xxfclib)
         set(XXFC_BUILD_PROFILE bytecode CACHE STRING "xxfclib profile" FORCE)
         set(BUILD_SHARED_LIBS OFF)
@@ -126,6 +95,9 @@ if(NOT TARGET xxsymbols::xxsymbols)
         set(XXSYMBOLS_BUILD_FRONTENDS OFF)
         set(XXSYMBOLS_OOM_TESTS OFF)
         set(XXSYMBOLS_WITH_PYTHON ON)
+        foreach(_backend PDB DWARF SYMTAB PORTABLE_PDB UNWIND)
+            set(XXSYMBOLS_WITH_${_backend} OFF)
+        endforeach()
         set(XXSYMBOLS_WITH_NET OFF)
         set(XXSYMBOLS_XXFCLIB_TARGET xxfclib::xxfclib)
         set(XXSYMBOLS_XXFCLIB_SOURCE_DIR "${XXDECOMPILER_XXFCLIB_SOURCE_DIR}")
@@ -154,21 +126,6 @@ add_library(cxpythondecompiler_core STATIC src/core.c src/core.h)
 target_include_directories(cxpythondecompiler_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(cxpythondecompiler_core PUBLIC xxdecompiler::xxdecompiler xxsymbols::xxsymbols xxbyte::xxbyte xxfclib::xxfclib)
 cxpythondecompiler_configure(cxpythondecompiler_core)
-# Without xxfclib's content detector the shim stands in for the one detector
-# function xxsymbols' ripper object names (see the file). It goes into the
-# xxfclib archive itself, which every linker reads after xxsymbols.
-get_target_property(_cxpd_xxfc xxfclib::xxfclib ALIASED_TARGET)
-if(NOT _cxpd_xxfc)
-    set(_cxpd_xxfc xxfclib::xxfclib)
-endif()
-get_target_property(_cxpd_xxfc_imported ${_cxpd_xxfc} IMPORTED)
-if(NOT _cxpd_xxfc_imported)
-    get_target_property(_cxpd_xxfc_sources ${_cxpd_xxfc} SOURCES)
-    list(FILTER _cxpd_xxfc_sources INCLUDE REGEX "xx_format_detect_device[.]c$")
-    if(NOT _cxpd_xxfc_sources)
-        target_sources(${_cxpd_xxfc} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/cxpythondecompiler_xxsymbols_shim.c")
-    endif()
-endif()
 
 set(_cxpd_frontends)
 if(CXPYTHONDECOMPILER_BUILD_CONSOLE)
