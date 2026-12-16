@@ -1050,7 +1050,8 @@ static void layout(ui_state *ui)
     if (b.width < UI_MIN_WIDTH) b.width = UI_MIN_WIDTH;
     if (b.height < UI_MIN_HEIGHT) b.height = UI_MIN_HEIGHT;
     if (ui->left < 16) ui->left = 16;
-    if (ui->left > b.width - 40) ui->left = b.width - 40;
+    /* the right side keeps room for the four tabs (47 columns) */
+    if (ui->left > b.width - 52) ui->left = b.width - 52;
     (void)xxwidgets_widget_set_rect(ui->path, (xxwidgets_rect){1, top, b.width - 36, 1});
     (void)xxwidgets_widget_set_rect(ui->open_file, (xxwidgets_rect){b.width - 34, top, 10, 1});
     (void)xxwidgets_widget_set_rect(ui->open_folder, (xxwidgets_rect){b.width - 23, top, 11, 1});
@@ -1061,15 +1062,20 @@ static void layout(ui_state *ui)
     (void)xxwidgets_widget_set_rect(ui->tabs[TAB_INFO], (xxwidgets_rect){x + 27, top + 2, 8, 1});
     (void)xxwidgets_widget_set_rect(ui->tabs[TAB_SYMBOLS], (xxwidgets_rect){x + 36, top + 2, 11, 1});
     right = b.width - 1;
-    (void)xxwidgets_widget_set_rect(ui->save_all, (xxwidgets_rect){right - 10, top + 2, 10, 1});
-    (void)xxwidgets_widget_set_rect(ui->save, (xxwidgets_rect){right - 17, top + 2, 6, 1});
-    (void)xxwidgets_widget_set_rect(ui->copy, (xxwidgets_rect){right - 24, top + 2, 6, 1});
-    (void)xxwidgets_widget_set_rect(ui->find_next, (xxwidgets_rect){right - 31, top + 2, 6, 1});
     {
-        int find_x = x + 48 + 6, find_w = right - 32 - find_x;
-        if (find_w < 6) find_w = 6;
-        (void)xxwidgets_widget_set_rect(ui->find_label, (xxwidgets_rect){x + 48, top + 2, 5, 1});
-        (void)xxwidgets_widget_set_rect(ui->find, (xxwidgets_rect){find_x, top + 2, find_w, 1});
+        /* Find label and field, then Find/Copy/Save/Save all (32 columns),
+         * go beside the tabs when a 12-column field fits there; otherwise on
+         * the free line under the tabs, so nothing draws over a tab. */
+        int wide = right - x >= 48 + 6 + 12 + 32;
+        int row = wide ? top + 2 : top + 3, label_x = wide ? x + 48 : x;
+        int find_x = label_x + 6, find_w = right - 32 - find_x;
+        if (find_w < 1) find_w = 1;
+        (void)xxwidgets_widget_set_rect(ui->save_all, (xxwidgets_rect){right - 10, row, 10, 1});
+        (void)xxwidgets_widget_set_rect(ui->save, (xxwidgets_rect){right - 17, row, 6, 1});
+        (void)xxwidgets_widget_set_rect(ui->copy, (xxwidgets_rect){right - 24, row, 6, 1});
+        (void)xxwidgets_widget_set_rect(ui->find_next, (xxwidgets_rect){right - 31, row, 6, 1});
+        (void)xxwidgets_widget_set_rect(ui->find_label, (xxwidgets_rect){label_x, row, 5, 1});
+        (void)xxwidgets_widget_set_rect(ui->find, (xxwidgets_rect){find_x, row, find_w, 1});
     }
     height = b.height - top - 6;
     (void)xxwidgets_widget_set_rect(ui->tree, (xxwidgets_rect){1, top + 2, ui->left, height + 2});

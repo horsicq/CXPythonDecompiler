@@ -254,9 +254,15 @@ if(BUILD_TESTING)
         add_test(NAME cxpythondecompiler.tui.version COMMAND CXPythonDecompilerTUI --version)
         set_tests_properties(cxpythondecompiler.tui.version PROPERTIES PASS_REGULAR_EXPRESSION "cxpythondecompiler-tui ${PROJECT_VERSION}")
     endif()
-    # The terminal viewer needs a real terminal; it is exercised by hand and,
-    # on POSIX hosts, could be driven through a pseudo-terminal. No Windows
-    # sibling has an automated TUI test either (see README).
+    # The terminal viewer needs a real terminal: on POSIX hosts tui.py drives
+    # it through pseudo-terminals. Windows has no automated TUI test (see README).
+    if(CXPYTHONDECOMPILER_BUILD_TUI AND UNIX AND EXISTS "${CXPYTHONDECOMPILER_PYTHON}"
+       AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/private_tests/tui.py")
+        add_test(NAME cxpythondecompiler.tui COMMAND "${CXPYTHONDECOMPILER_PYTHON}" -I -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/private_tests/tui.py" "$<TARGET_FILE:CXPythonDecompilerTUI>"
+            "${CXPYTHONDECOMPILER_FIXTURES}" "${CMAKE_BINARY_DIR}/tests/tui")
+        set_tests_properties(cxpythondecompiler.tui PROPERTIES TIMEOUT 300)
+    endif()
     if(CXPYTHONDECOMPILER_BUILD_GUI AND (APPLE OR WIN32 OR DEFINED ENV{DISPLAY}))
         if(EXISTS "${CXPYTHONDECOMPILER_PYTHON}" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/private_tests/gui.py")
             add_test(NAME cxpythondecompiler.gui COMMAND "${CXPYTHONDECOMPILER_PYTHON}" -I -B
