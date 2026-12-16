@@ -1,0 +1,54 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": { "major": 3, "minor": 21, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "release",
+      "displayName": "Release: console, TUI and native GUI",
+      "binaryDir": "${sourceDir}/build/release",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    },
+    {
+      "name": "console-only",
+      "inherits": "release",
+      "displayName": "Release: console only, no desktop dependencies",
+      "binaryDir": "${sourceDir}/build/console",
+      "cacheVariables": { "CXPYTHONDECOMPILER_BUILD_GUI": "OFF", "CXPYTHONDECOMPILER_BUILD_TUI": "OFF" }
+    },
+    {
+      "name": "tui-only",
+      "inherits": "release",
+      "displayName": "Release: console and TUI",
+      "binaryDir": "${sourceDir}/build/tui",
+      "cacheVariables": { "CXPYTHONDECOMPILER_BUILD_GUI": "OFF" }
+    },
+    {
+      "name": "windows-msvc-x64",
+      "inherits": "release",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/build/msvc-x64",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" }
+    },
+    {
+      "name": "windows-msvc-arm64",
+      "inherits": "windows-msvc-x64",
+      "architecture": "ARM64",
+      "binaryDir": "${sourceDir}/build/msvc-arm64"
+    }
+  ],
+  "buildPresets": [
+    { "name": "release", "configurePreset": "release", "configuration": "Release" },
+    { "name": "console-only", "configurePreset": "console-only", "configuration": "Release" },
+    { "name": "tui-only", "configurePreset": "tui-only", "configuration": "Release" },
+    { "name": "windows-msvc-x64", "configurePreset": "windows-msvc-x64", "configuration": "Release" },
+    { "name": "windows-msvc-arm64", "configurePreset": "windows-msvc-arm64", "configuration": "Release" }
+  ],
+  "testPresets": [
+    { "name": "release", "configurePreset": "release", "configuration": "Release", "output": { "outputOnFailure": true } },
+    { "name": "console-only", "configurePreset": "console-only", "configuration": "Release", "output": { "outputOnFailure": true } },
+    { "name": "tui-only", "configurePreset": "tui-only", "configuration": "Release", "output": { "outputOnFailure": true } },
+    { "name": "windows-msvc-x64", "configurePreset": "windows-msvc-x64", "configuration": "Release", "output": { "outputOnFailure": true } },
+    { "name": "windows-msvc-arm64", "configurePreset": "windows-msvc-arm64", "configuration": "Release", "output": { "outputOnFailure": true } }
+  ]
+}
