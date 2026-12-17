@@ -11,6 +11,10 @@
  * selects its code object). Units are read and decompiled only when they are expanded or
  * selected, so big folders and archives open at once; xxwidgets has no worker
  * for this, and decompiling one unit is a bounded library call. */
+#if !defined(_WIN32) && !defined(_XOPEN_SOURCE)
+#define _XOPEN_SOURCE 700
+#endif
+
 #include "ui.h"
 #include "core.h"
 #include "elements.h"
