@@ -13,6 +13,7 @@
  * for this, and decompiling one unit is a bounded library call. */
 #include "ui.h"
 #include "core.h"
+#include "elements.h"
 
 #include <xxwidgets/xxwidgets_forms.h>
 #include <xxwidgets/xxwidgets_codeview.h>
@@ -54,21 +55,35 @@ enum {
     ACT_COPY_VIEW,
     ACT_FIND,
     ACT_FIND_NEXT,
-    ACT_TAB_SOURCE,
+    ACT_TAB_SOURCE, /* one per tab, in tab order */
+    ACT_TAB_IL,
     ACT_TAB_DISASM,
+    ACT_TAB_ELEMENTS,
     ACT_TAB_INFO,
     ACT_TAB_SYMBOLS,
     ACT_ABOUT,
     ACT_SELECT,
     ACT_SYMBOL_SELECT,
-    ACT_DISASM_CARET
+    ACT_DISASM_CARET,
+    ACT_SOURCE_CARET,  /* the Python view's caret moved: highlight the element */
+    ACT_ELEMENT_MENU,  /* context menu of the element at the caret */
+    ACT_ELEMENT_INFO,
+    ACT_RENAME,
+    ACT_SET_TYPE,
+    ACT_ADD_PARAMETER,
+    ACT_GO_DEFINITION,
+    ACT_NEXT_REFERENCE,
+    ACT_ELEMENT_ROW,   /* Elements table row activated */
+    ACT_REVERT
 };
 
-enum { TAB_SOURCE = 0, TAB_DISASM, TAB_INFO, TAB_SYMBOLS, TAB_COUNT };
+enum { TAB_SOURCE = 0, TAB_IL, TAB_DISASM, TAB_ELEMENTS, TAB_INFO, TAB_SYMBOLS, TAB_COUNT };
 
 /* Source and Disassembly are code views, Info and Symbols are tables. */
-#define IS_CODE_TAB(tab) ((tab) == TAB_SOURCE || (tab) == TAB_DISASM)
+#define IS_CODE_TAB(tab) ((tab) == TAB_SOURCE || (tab) == TAB_IL || (tab) == TAB_DISASM)
 #define SYMBOL_COLUMNS 5
+#define ELEMENT_COLUMNS 6
+#define TABS_WIDTH 67 /* six tab buttons and their gaps */
 
 /* Line marker colors (light, dark). */
 #define MARK_CODE_LIGHT 0xE3EEFFu       /* lines of the selected code object */
@@ -107,6 +122,14 @@ typedef struct ui_state {
     size_t dis_lines;
     size_t linked_line;                 /* Source line marked from the Disassembly caret, 0 none */
     uint32_t linked_original;           /* its original line */
+    /* elements of the shown unit: tokens of the Python view, the highlighted
+     * element (by GUID, so it survives edits), the context menu anchor */
+    xxwidgets_code_token *tokens;
+    size_t token_count, token_capacity;
+    size_t *row_elements;               /* Elements table row -> element */
+    char highlight_guid[CXPD_GUID_SIZE];
+    int menu_x, menu_y;
+    size_t edits;                       /* edits made in this session (status) */
 } ui_state;
 
 static void set_status(ui_state *ui, const char *format, ...)
@@ -489,7 +512,7 @@ static void select_tab(ui_state *ui, int tab)
     ui->tab = tab;
     for (i = 0; i < TAB_COUNT; ++i) {
         char label[32];
-        static const char *const names[TAB_COUNT] = {"Source", "Disassembly", "Info", "Symbols"};
+        static const char *const names[TAB_COUNT] = {"Python", "IL", "Disassembly", "Elements", "Info", "Symbols"};
         snprintf(label, sizeof(label), i == tab ? "[%s]" : "%s", names[i]);
         (void)xxwidgets_widget_set_text(ui->tabs[i], label);
         (void)xxwidgets_widget_set_visible(ui->views[i], i == tab);
@@ -532,6 +555,8 @@ static void clear_view(ui_state *ui, int tab)
     }
 }
 
+static void apply_tokens(ui_state *ui);
+
 /* Puts the unit's decompiled source into the Source view when it shows
  * another unit (fallback markers rescanned, selection markers pending). */
 static void ensure_source(ui_state *ui)
@@ -546,6 +571,8 @@ static void ensure_source(ui_state *ui)
         if (!source) cxpd_text_printf(&text, "# decompile failed: %s\n", cxpd_unit_diagnostic(ui->input, ui->unit));
         (void)set_code_text(ui->views[TAB_SOURCE], source ? source : text.data, "source");
         scan_fallbacks(ui);
+        ui->highlight_guid[0] = 0;
+        apply_tokens(ui);
         ui->shown_unit[TAB_SOURCE] = ui->unit;
         ui->shown_code[TAB_SOURCE] = SIZE_MAX;
         cxpd_text_free(&text);
@@ -579,6 +606,448 @@ static void build_symbols(ui_state *ui)
     cxpd_text_free(&text);
 }
 
+static void refresh_view(ui_state *ui);
+static void refresh_tree(ui_state *ui);
+/* ------------------------------------------------------------- elements */
+
+#define NO_ELEMENT CXPD_NO_ELEMENT
+
+/* Tokens of the Python view: every reference of every element (one token
+ * per place: "x += 1" has a store and a load at the same bytes), id =
+ * element index + 1, the definition flagged. The highlight follows the
+ * remembered GUID. */
+static void apply_tokens(ui_state *ui)
+{
+    xxwidgets_widget *view = ui->views[TAB_SOURCE];
+    size_t count, i, r, n = 0, total = 0, highlight = NO_ELEMENT;
+    char error[256];
+    ui->token_count = 0;
+    (void)xxwidgets_codeview_set_tokens(view, NULL, 0);
+    if (!ui->input || ui->unit == SIZE_MAX || cxpd_elem_build(ui->input, ui->unit, error, sizeof(error)) != CXPD_OK) {
+        (void)xxwidgets_codeview_set_highlight(view, 0);
+        return;
+    }
+    count = cxpd_elem_count(ui->input, ui->unit);
+    for (i = 1; i < count; ++i) total += cxpd_elem_at(ui->input, ui->unit, i)->ref_count;
+    if (total > ui->token_capacity) {
+        xxwidgets_code_token *bigger = (xxwidgets_code_token *)realloc(ui->tokens, total * sizeof(*bigger));
+        if (!bigger) return;
+        ui->tokens = bigger;
+        ui->token_capacity = total;
+    }
+    for (i = 1; i < count; ++i) {
+        const cxpd_elem *e = cxpd_elem_at(ui->input, ui->unit, i);
+        for (r = 0; r < e->ref_count; ++r) {
+            ui->tokens[n].offset = e->refs[r].offset;
+            ui->tokens[n].length = e->refs[r].length;
+            ui->tokens[n].id = (uint64_t)i + 1;
+            ui->tokens[n].flags = r == e->definition ? XXWIDGETS_CODE_TOKEN_DEFINITION : 0;
+            ++n;
+        }
+        if (ui->highlight_guid[0] && !strcmp(e->guid, ui->highlight_guid)) highlight = i;
+    }
+    /* text order; one token per place (the definition wins) */
+    for (i = 1; i < n; ++i) {
+        xxwidgets_code_token t = ui->tokens[i];
+        size_t k = i;
+        while (k > 0 && (ui->tokens[k - 1].offset > t.offset || (ui->tokens[k - 1].offset == t.offset && ui->tokens[k - 1].flags < t.flags))) {
+            ui->tokens[k] = ui->tokens[k - 1];
+            --k;
+        }
+        ui->tokens[k] = t;
+    }
+    for (i = 0, r = 0; i < n; ++i)
+        if (!r || ui->tokens[i].offset >= ui->tokens[r - 1].offset + ui->tokens[r - 1].length) ui->tokens[r++] = ui->tokens[i];
+    ui->token_count = r;
+    if (xxwidgets_codeview_set_tokens(view, ui->tokens, ui->token_count) != XXWIDGETS_OK) ui->token_count = 0;
+    (void)xxwidgets_codeview_set_highlight(view, highlight != NO_ELEMENT ? (uint64_t)highlight + 1 : 0);
+}
+
+/* The element at the Python view's caret, NO_ELEMENT none. */
+static size_t caret_element(ui_state *ui)
+{
+    xxwidgets_code_token token;
+    if (!ui->input || ui->unit == SIZE_MAX || !ui->token_count) return NO_ELEMENT;
+    if (xxwidgets_codeview_token_at(ui->views[TAB_SOURCE], xxwidgets_codeview_cursor(ui->views[TAB_SOURCE]), &token) != XXWIDGETS_OK) return NO_ELEMENT;
+    return (size_t)token.id - 1;
+}
+
+static void element_status(ui_state *ui, size_t element)
+{
+    const cxpd_elem *e = element != NO_ELEMENT ? cxpd_elem_at(ui->input, ui->unit, element) : NULL;
+    if (!e) return;
+    set_status(ui, "%s %s | %zu reference%s%s%s | %s%s", cxpd_elem_kind_name(e->kind), e->path, e->ref_count, e->ref_count == 1 ? "" : "s",
+               e->type ? " | type " : "", e->type ? e->type : "", e->guid, cxpd_unit_edited(ui->input, ui->unit) ? " | edited" : "");
+}
+
+/* Highlights every reference of an element (NO_ELEMENT clears it). */
+static void highlight_element(ui_state *ui, size_t element)
+{
+    const cxpd_elem *e = element != NO_ELEMENT ? cxpd_elem_at(ui->input, ui->unit, element) : NULL;
+    if (e) snprintf(ui->highlight_guid, sizeof(ui->highlight_guid), "%s", e->guid);
+    else ui->highlight_guid[0] = 0;
+    (void)xxwidgets_codeview_set_highlight(ui->views[TAB_SOURCE], e ? (uint64_t)element + 1 : 0);
+    if (e) element_status(ui, element);
+}
+
+static void source_caret(ui_state *ui)
+{
+    size_t element = caret_element(ui);
+    if (element != NO_ELEMENT) highlight_element(ui, element);
+    else if (xxwidgets_codeview_highlight(ui->views[TAB_SOURCE])) {
+        ui->highlight_guid[0] = 0;
+        (void)xxwidgets_codeview_set_highlight(ui->views[TAB_SOURCE], 0);
+        update_status(ui);
+    }
+}
+
+/* Puts the caret on a reference of an element and highlights it. */
+static void go_to_reference(ui_state *ui, size_t element, size_t ref)
+{
+    const cxpd_elem *e = cxpd_elem_at(ui->input, ui->unit, element);
+    xxwidgets_widget *view = ui->views[TAB_SOURCE];
+    if (!e || !e->ref_count) return;
+    if (ref >= e->ref_count) ref = 0;
+    select_tab(ui, TAB_SOURCE);
+    refresh_view(ui);
+    (void)xxwidgets_codeview_ensure_line_visible(view, e->refs[ref].line);
+    (void)xxwidgets_codeview_set_selection(view, e->refs[ref].offset, e->refs[ref].length);
+    highlight_element(ui, element);
+}
+
+static void go_to_definition(ui_state *ui, size_t element)
+{
+    const cxpd_elem *e = element != NO_ELEMENT ? cxpd_elem_at(ui->input, ui->unit, element) : NULL;
+    if (!e || !e->ref_count) {
+        set_status(ui, e ? "%s has no reference in the source." : "No element at the caret.", e ? e->path : "");
+        return;
+    }
+    go_to_reference(ui, element, e->definition < e->ref_count ? e->definition : 0);
+}
+
+/* The next reference after the caret (wraps). */
+static void next_reference(ui_state *ui, size_t element)
+{
+    const cxpd_elem *e = element != NO_ELEMENT ? cxpd_elem_at(ui->input, ui->unit, element) : NULL;
+    size_t caret = xxwidgets_codeview_cursor(ui->views[TAB_SOURCE]), r;
+    if (!e || !e->ref_count) {
+        set_status(ui, "No element at the caret.");
+        return;
+    }
+    for (r = 0; r < e->ref_count; ++r)
+        if (e->refs[r].offset >= caret) break;
+    go_to_reference(ui, element, r < e->ref_count ? r : 0);
+}
+
+/* The Python view after an edit of the unit's source: same first visible
+ * line and caret line, fallback markers and tokens rebuilt. */
+static void reload_edited_source(ui_state *ui)
+{
+    xxwidgets_widget *view = ui->views[TAB_SOURCE];
+    size_t first = xxwidgets_codeview_first_visible_line(view), line = xxwidgets_codeview_current_line(view), size = 0;
+    const char *source = cxpd_unit_source(ui->input, ui->unit, &size);
+    (void)set_code_text(view, source ? source : "", "source");
+    scan_fallbacks(ui);
+    ui->shown_unit[TAB_SOURCE] = ui->unit;
+    ui->shown_code[TAB_SOURCE] = SIZE_MAX;
+    (void)xxwidgets_codeview_set_markers(view, ui->markers ? ui->markers + 1 : NULL, ui->markers ? ui->fallback_count : 0);
+    ui->shown_code[TAB_SOURCE] = ui->code;
+    apply_tokens(ui);
+    if (line) (void)xxwidgets_codeview_go_to_line(view, line);
+    if (first) (void)xxwidgets_codeview_set_first_visible_line(view, first);
+    ui->shown_unit[TAB_ELEMENTS] = SIZE_MAX;
+    refresh_tree(ui);
+}
+
+/* Shows the edit's messages; returns nonzero when the edit was made. */
+static int finish_edit(ui_state *ui, cxpd_status status, cxpd_text *messages, const char *what, int interactive)
+{
+    if (status == CXPD_OK) {
+        ++ui->edits;
+        reload_edited_source(ui);
+        if (ui->highlight_guid[0]) {
+            size_t element = cxpd_elem_find(ui->input, ui->unit, ui->highlight_guid);
+            if (element != NO_ELEMENT) element_status(ui, element);
+        } else
+            set_status(ui, "%s done.", what);
+        return 1;
+    }
+    if (interactive && messages->size) (void)xxwidgets_text_dialog(ui->window, what, messages->data);
+    set_status(ui, "%s refused: %s", what, messages->size ? messages->data : "the edit could not be made");
+    return 0;
+}
+
+/* Edits by GUID: the scripting surface the dialogs and the smoke test use. */
+static int edit_rename(ui_state *ui, size_t element, const char *name, int interactive)
+{
+    cxpd_text messages;
+    cxpd_status status;
+    int done;
+    cxpd_text_init(&messages);
+    status = cxpd_elem_rename_check(ui->input, ui->unit, element, name, &messages);
+    if (status == CXPD_OK && interactive && messages.size) {
+        int accepted = 0;
+        cxpd_text_puts(&messages, "\nRename anyway?");
+        if (xxwidgets_question_dialog(ui->window, "Rename", messages.data, "Rename", "Cancel", &accepted) != XXWIDGETS_OK || !accepted) {
+            cxpd_text_free(&messages);
+            set_status(ui, "Rename cancelled.");
+            return 0;
+        }
+    }
+    messages.size = 0;
+    if (messages.data) messages.data[0] = 0;
+    if (status == CXPD_OK) status = cxpd_elem_rename(ui->input, ui->unit, element, name, &messages);
+    else (void)cxpd_elem_rename_check(ui->input, ui->unit, element, name, &messages);
+    done = finish_edit(ui, status, &messages, "Rename", interactive);
+    cxpd_text_free(&messages);
+    return done;
+}
+
+enum { EDIT_TYPE = 1, EDIT_RETURN, EDIT_DEFAULT, EDIT_REMOVE, EDIT_ADD };
+
+static int edit_element(ui_state *ui, int what, size_t element, const char *a, const char *b, const char *c, int flag, int interactive)
+{
+    cxpd_text messages;
+    cxpd_status status;
+    const char *title = what == EDIT_TYPE ? "Change type" : what == EDIT_RETURN ? "Change return type" : what == EDIT_DEFAULT ? "Set default"
+                        : what == EDIT_REMOVE ? "Remove parameter" : "Add parameter";
+    int done;
+    cxpd_text_init(&messages);
+    switch (what) {
+        case EDIT_TYPE: status = cxpd_elem_set_type(ui->input, ui->unit, element, a, &messages); break;
+        case EDIT_RETURN: status = cxpd_elem_set_return_type(ui->input, ui->unit, element, a, &messages); break;
+        case EDIT_DEFAULT: status = cxpd_elem_set_default(ui->input, ui->unit, element, a, &messages); break;
+        case EDIT_REMOVE: status = cxpd_elem_remove_parameter(ui->input, ui->unit, element, &messages); break;
+        default: status = cxpd_elem_add_parameter(ui->input, ui->unit, element, a, b, c, flag, &messages); break;
+    }
+    done = finish_edit(ui, status, &messages, title, interactive);
+    if (done && interactive && messages.size) set_status(ui, "%s done; %s", title, messages.data);
+    cxpd_text_free(&messages);
+    return done;
+}
+
+static void ask_rename(ui_state *ui, size_t element)
+{
+    const cxpd_elem *e = element != NO_ELEMENT ? cxpd_elem_at(ui->input, ui->unit, element) : NULL;
+    char name[256];
+    xxwidgets_form_field field = {"New name", name, sizeof(name), 0, 0};
+    int accepted = 0;
+    char title[300];
+    if (!e) {
+        set_status(ui, "No element at the caret to rename.");
+        return;
+    }
+    snprintf(name, sizeof(name), "%s", e->name);
+    snprintf(title, sizeof(title), "Rename %s %s", cxpd_elem_kind_name(e->kind), e->path);
+    if (xxwidgets_form_dialog(ui->window, title, &field, 1, &accepted) != XXWIDGETS_OK || !accepted) return;
+    (void)edit_rename(ui, element, name, 1);
+}
+
+static void ask_type(ui_state *ui, size_t element, int what)
+{
+    const cxpd_elem *e = element != NO_ELEMENT ? cxpd_elem_at(ui->input, ui->unit, element) : NULL;
+    char value[512];
+    xxwidgets_form_field field = {what == EDIT_DEFAULT ? "Default (empty removes it)" : "Type (empty removes it)", value, sizeof(value), 0, 0};
+    int accepted = 0;
+    char title[300];
+    if (!e) return;
+    snprintf(value, sizeof(value), "%s", what == EDIT_DEFAULT ? (e->default_text ? e->default_text : "") : (e->type ? e->type : ""));
+    snprintf(title, sizeof(title), "%s of %s", what == EDIT_DEFAULT ? "Default" : what == EDIT_RETURN ? "Return type" : "Type", e->path);
+    if (xxwidgets_form_dialog(ui->window, title, &field, 1, &accepted) != XXWIDGETS_OK || !accepted) return;
+    (void)edit_element(ui, what, element, value, NULL, NULL, 0, 1);
+}
+
+static void ask_add_parameter(ui_state *ui, size_t element)
+{
+    const cxpd_elem *e = element != NO_ELEMENT ? cxpd_elem_at(ui->input, ui->unit, element) : NULL;
+    char name[256] = "", type[512] = "", value[512] = "", title[300];
+    xxwidgets_form_field fields[4] = {{"Name", name, sizeof(name), 0, 0},
+                                      {"Type (optional)", type, sizeof(type), 0, 0},
+                                      {"Default (optional)", value, sizeof(value), 0, 0},
+                                      {"Keyword-only", NULL, 0, 1, 0}};
+    int accepted = 0;
+    if (!e) return;
+    snprintf(title, sizeof(title), "Add parameter to %s", e->path);
+    if (xxwidgets_form_dialog(ui->window, title, fields, 4, &accepted) != XXWIDGETS_OK || !accepted) return;
+    (void)edit_element(ui, EDIT_ADD, element, name, type[0] ? type : NULL, value[0] ? value : NULL, fields[3].checked, 1);
+}
+
+static void show_element_info(ui_state *ui, size_t element)
+{
+    cxpd_text text;
+    char title[300];
+    const cxpd_elem *e = element != NO_ELEMENT ? cxpd_elem_at(ui->input, ui->unit, element) : NULL;
+    if (!e) {
+        set_status(ui, "No element at the caret.");
+        return;
+    }
+    cxpd_text_init(&text);
+    (void)cxpd_elem_info(ui->input, ui->unit, element, 0, &text);
+    snprintf(title, sizeof(title), "%s %s", cxpd_elem_kind_name(e->kind), e->path);
+    (void)xxwidgets_text_dialog(ui->window, title, text.data ? text.data : "");
+    cxpd_text_free(&text);
+}
+
+static void revert_edits(ui_state *ui)
+{
+    if (!ui->input || ui->unit == SIZE_MAX || !cxpd_unit_edited(ui->input, ui->unit)) {
+        set_status(ui, "The unit has no edits.");
+        return;
+    }
+    (void)cxpd_unit_revert(ui->input, ui->unit);
+    reload_edited_source(ui);
+    set_status(ui, "Edits of %s reverted.", cxpd_unit_name(ui->input, ui->unit));
+}
+
+/* Menu of the element at the caret. Items are "-" separators and '~'
+ * prefixes for what does not apply; ids parallel the items. */
+enum { M_INFO = 1, M_DEFINITION, M_NEXT, M_RENAME, M_TYPE, M_RETURN, M_DEFAULT, M_ADD, M_REMOVE, M_COPY_GUID, M_COPY_PATH, M_REVERT };
+
+static size_t element_menu_items(ui_state *ui, size_t element, const char **items, int *ids, size_t capacity)
+{
+    const cxpd_elem *e = element != NO_ELEMENT ? cxpd_elem_at(ui->input, ui->unit, element) : NULL;
+    size_t n = 0;
+    int named = e && e->kind != CXPD_ELEM_MODULE && e->kind != CXPD_ELEM_LAMBDA && e->kind != CXPD_ELEM_COMPREHENSION && e->kind != CXPD_ELEM_BUILTIN &&
+                e->kind != CXPD_ELEM_UNRESOLVED;
+    int typed = e && (e->kind == CXPD_ELEM_PARAMETER || e->kind == CXPD_ELEM_LOCAL || e->kind == CXPD_ELEM_GLOBAL || e->kind == CXPD_ELEM_CLASS_ATTRIBUTE);
+    int function = e && e->kind == CXPD_ELEM_FUNCTION;
+    int parameter = e && e->kind == CXPD_ELEM_PARAMETER && !(e->flags & (CXPD_ELEM_F_VARARGS | CXPD_ELEM_F_VARKW));
+#define ITEM(text, id, enabled)                                       \
+    do {                                                              \
+        if (n < capacity) {                                           \
+            items[n] = (enabled) ? (text) : "~" text;                 \
+            ids[n++] = (id);                                          \
+        }                                                             \
+    } while (0)
+#define SEPARATOR()                    \
+    do {                               \
+        if (n < capacity) {            \
+            items[n] = "-";            \
+            ids[n++] = 0;              \
+        }                              \
+    } while (0)
+    ITEM("Info\tCtrl+I", M_INFO, e != NULL);
+    ITEM("Go to definition\tF12", M_DEFINITION, e && e->definition < e->ref_count);
+    ITEM("Next reference\tShift+F12", M_NEXT, e && e->ref_count > 1);
+    SEPARATOR();
+    ITEM("Rename...\tF2", M_RENAME, named);
+    ITEM("Change type...", M_TYPE, typed);
+    ITEM("Change return type...", M_RETURN, function);
+    ITEM("Set default...", M_DEFAULT, parameter);
+    ITEM("Add parameter...", M_ADD, function);
+    ITEM("Remove parameter", M_REMOVE, e && e->kind == CXPD_ELEM_PARAMETER);
+    SEPARATOR();
+    ITEM("Copy GUID", M_COPY_GUID, e != NULL);
+    ITEM("Copy path", M_COPY_PATH, e != NULL);
+    ITEM("Revert edits of the unit", M_REVERT, ui->input && ui->unit != SIZE_MAX && cxpd_unit_edited(ui->input, ui->unit));
+#undef ITEM
+#undef SEPARATOR
+    /* the terminal's choice dialog has no columns: drop the shortcut hints */
+    return n;
+}
+
+static void element_action(ui_state *ui, size_t element, int id)
+{
+    const cxpd_elem *e = element != NO_ELEMENT ? cxpd_elem_at(ui->input, ui->unit, element) : NULL;
+    switch (id) {
+        case M_INFO: show_element_info(ui, element); break;
+        case M_DEFINITION: go_to_definition(ui, element); break;
+        case M_NEXT: next_reference(ui, element); break;
+        case M_RENAME: ask_rename(ui, element); break;
+        case M_TYPE: ask_type(ui, element, EDIT_TYPE); break;
+        case M_RETURN: ask_type(ui, element, EDIT_RETURN); break;
+        case M_DEFAULT: ask_type(ui, element, EDIT_DEFAULT); break;
+        case M_ADD: ask_add_parameter(ui, element); break;
+        case M_REMOVE: {
+            int accepted = 0;
+            char question[400];
+            if (!e) break;
+            snprintf(question, sizeof(question), "Remove the parameter %s?", e->path);
+            if (xxwidgets_question_dialog(ui->window, "Remove parameter", question, "Remove", "Cancel", &accepted) == XXWIDGETS_OK && accepted)
+                (void)edit_element(ui, EDIT_REMOVE, element, NULL, NULL, NULL, 0, 1);
+            break;
+        }
+        case M_COPY_GUID:
+        case M_COPY_PATH:
+            if (e && xxwidgets_clipboard_set_text(ui->window, id == M_COPY_GUID ? e->guid : e->path) == XXWIDGETS_OK)
+                set_status(ui, "Copied %s.", id == M_COPY_GUID ? e->guid : e->path);
+            break;
+        case M_REVERT: revert_edits(ui); break;
+        default: break;
+    }
+}
+
+static void element_menu(ui_state *ui)
+{
+    const char *items[24];
+    char *plain[24];
+    int ids[24], selected = -1;
+    size_t element, n, i;
+    if (ui->tab != TAB_SOURCE || !ui->input || ui->unit == SIZE_MAX) return;
+    element = caret_element(ui);
+    if (element != NO_ELEMENT) highlight_element(ui, element);
+    n = element_menu_items(ui, element, items, ids, 24);
+    /* "Rename...\tF2" is shown "Rename...  (F2)" */
+    for (i = 0; i < n; ++i) {
+        const char *tab = strchr(items[i], '\t');
+        plain[i] = NULL;
+        if (tab) {
+            size_t length = (size_t)(tab - items[i]);
+            plain[i] = (char *)malloc(length + strlen(tab) + 8);
+            if (plain[i]) {
+                sprintf(plain[i], "%.*s  (%s)", (int)length, items[i], tab + 1);
+                items[i] = plain[i];
+            }
+        }
+    }
+    if (ui->menu_x < 0) {
+        /* from the keyboard: beside the caret line (cells in the terminal,
+         * points of the window elsewhere) */
+        size_t row = xxwidgets_codeview_current_line(ui->views[TAB_SOURCE]), first = xxwidgets_codeview_first_visible_line(ui->views[TAB_SOURCE]);
+        size_t visible = row >= first ? row - first : 0;
+        ui->menu_x = ui->backend == XXWIDGETS_BACKEND_TUI ? 8 : 60;
+        ui->menu_y = ui->backend == XXWIDGETS_BACKEND_TUI ? (int)visible : (int)(visible * 16 + 16);
+    }
+    if (xxwidgets_popup_menu(ui->views[TAB_SOURCE], ui->menu_x, ui->menu_y, items, n, &selected) == XXWIDGETS_OK && selected >= 0 && (size_t)selected < n)
+        element_action(ui, element, ids[selected]);
+    for (i = 0; i < n; ++i) free(plain[i]);
+}
+
+/* Elements table: one row per element (the module first). */
+static void build_elements(ui_state *ui)
+{
+    cxpd_text text;
+    char error[256];
+    size_t i, count, row = 0;
+    cxpd_text_init(&text);
+    free(ui->row_elements);
+    ui->row_elements = NULL;
+    if (cxpd_elem_build(ui->input, ui->unit, error, sizeof(error)) != CXPD_OK) {
+        cxpd_text_printf(&text, "-\tno elements: %s\t\t\t\t\n", error[0] ? error : "the unit has no source");
+    } else {
+        count = cxpd_elem_count(ui->input, ui->unit);
+        ui->row_elements = (size_t *)calloc(count ? count : 1, sizeof(size_t));
+        for (i = 0; i < count; ++i) {
+            const cxpd_elem *e = cxpd_elem_at(ui->input, ui->unit, i);
+            cxpd_text_printf(&text, "%s\t%s\t%zu\t%u\t%s\t%s\n", cxpd_elem_kind_name(e->kind), e->path, e->ref_count, (unsigned)e->line, e->type ? e->type : "",
+                             e->guid);
+            if (ui->row_elements) ui->row_elements[row++] = i;
+        }
+    }
+    build_rows(&ui->rows[TAB_ELEMENTS], text.data ? text.data : "", text.size, ELEMENT_COLUMNS, 0);
+    show_rows(ui, TAB_ELEMENTS, -1);
+    cxpd_text_free(&text);
+}
+
+static void element_row(ui_state *ui)
+{
+    int row = -1;
+    if (!ui->input || ui->unit == SIZE_MAX || !ui->row_elements || xxwidgets_widget_get_value(ui->views[TAB_ELEMENTS], &row) != XXWIDGETS_OK || row < 0 ||
+        (size_t)row >= ui->rows[TAB_ELEMENTS].rows)
+        return;
+    go_to_definition(ui, ui->row_elements[row]);
+}
+
 /* Builds the current tab for the selection when it is stale. */
 static void refresh_view(ui_state *ui)
 {
@@ -602,6 +1071,25 @@ static void refresh_view(ui_state *ui)
             if (symbol != SIZE_MAX && symbol < ui->rows[tab].rows) (void)xxwidgets_widget_set_value(ui->views[tab], (int)symbol);
             ui->shown_code[tab] = ui->code;
         }
+    } else if (tab == TAB_IL || tab == TAB_ELEMENTS) {
+        /* per unit, not per code object */
+        if (ui->shown_unit[tab] != ui->unit) {
+            if (tab == TAB_IL) {
+                (void)cxpd_unit_il(ui->input, ui->unit, &text);
+                (void)set_code_text(ui->views[tab], text.data ? text.data : "", "IL");
+            } else
+                build_elements(ui);
+            ui->shown_unit[tab] = ui->unit;
+        }
+        if (tab == TAB_ELEMENTS && ui->shown_code[tab] != ui->code && ui->row_elements) {
+            size_t element = ui->code == SIZE_MAX ? SIZE_MAX : cxpd_elem_for_code(ui->input, ui->unit, ui->code), row;
+            for (row = 0; element != SIZE_MAX && row < ui->rows[tab].rows; ++row)
+                if (ui->row_elements[row] == element) {
+                    (void)xxwidgets_widget_set_value(ui->views[tab], (int)row);
+                    break;
+                }
+        }
+        ui->shown_code[tab] = ui->code;
     } else if (ui->shown_unit[tab] != ui->unit || ui->shown_code[tab] != ui->code) {
         if (tab == TAB_DISASM) {
             free(ui->dis_addresses);
@@ -743,6 +1231,10 @@ static void close_input(ui_state *ui)
     ui->dis_addresses = NULL;
     ui->dis_lines = 0;
     ui->linked_line = 0;
+    ui->token_count = 0;
+    ui->highlight_guid[0] = 0;
+    free(ui->row_elements);
+    ui->row_elements = NULL;
     for (i = 0; i < TAB_COUNT; ++i) {
         if (ui->views[i]) clear_view(ui, i);
         else free_rows(&ui->rows[i]);
@@ -999,7 +1491,10 @@ static int find_next(ui_state *ui)
     if (IS_CODE_TAB(ui->tab)) {
         xxwidgets_widget *view = ui->views[ui->tab];
         if (xxwidgets_codeview_find(view, needle, 0, 0) == XXWIDGETS_OK) {
-            size_t line = xxwidgets_codeview_current_line(view);
+            size_t line = xxwidgets_codeview_current_line(view), element;
+            /* the Python view: the name at the caret gets highlighted, the
+             * status keeps the find result */
+            if (ui->tab == TAB_SOURCE && (element = caret_element(ui)) != NO_ELEMENT) highlight_element(ui, element);
             set_status(ui, "Found \"%s\" at line %zu.", needle, line);
             free(needle);
             return line ? (int)(line - 1) : 0;
@@ -1050,24 +1545,29 @@ static void layout(ui_state *ui)
     if (b.width < UI_MIN_WIDTH) b.width = UI_MIN_WIDTH;
     if (b.height < UI_MIN_HEIGHT) b.height = UI_MIN_HEIGHT;
     if (ui->left < 16) ui->left = 16;
-    /* the right side keeps room for the four tabs (47 columns) */
-    if (ui->left > b.width - 52) ui->left = b.width - 52;
+    /* the right side keeps room for the six tabs (67 columns) */
+    if (ui->left > b.width - TABS_WIDTH - 5) ui->left = b.width - TABS_WIDTH - 5;
     (void)xxwidgets_widget_set_rect(ui->path, (xxwidgets_rect){1, top, b.width - 36, 1});
     (void)xxwidgets_widget_set_rect(ui->open_file, (xxwidgets_rect){b.width - 34, top, 10, 1});
     (void)xxwidgets_widget_set_rect(ui->open_folder, (xxwidgets_rect){b.width - 23, top, 11, 1});
     (void)xxwidgets_widget_set_rect(ui->load, (xxwidgets_rect){b.width - 11, top, 10, 1});
     x = ui->left + 2;
-    (void)xxwidgets_widget_set_rect(ui->tabs[TAB_SOURCE], (xxwidgets_rect){x, top + 2, 10, 1});
-    (void)xxwidgets_widget_set_rect(ui->tabs[TAB_DISASM], (xxwidgets_rect){x + 11, top + 2, 15, 1});
-    (void)xxwidgets_widget_set_rect(ui->tabs[TAB_INFO], (xxwidgets_rect){x + 27, top + 2, 8, 1});
-    (void)xxwidgets_widget_set_rect(ui->tabs[TAB_SYMBOLS], (xxwidgets_rect){x + 36, top + 2, 11, 1});
+    {
+        /* "[Python]" and so on: the label and its brackets plus two */
+        static const int widths[TAB_COUNT] = {10, 6, 15, 12, 8, 11};
+        int at = x;
+        for (int i = 0; i < TAB_COUNT; ++i) {
+            (void)xxwidgets_widget_set_rect(ui->tabs[i], (xxwidgets_rect){at, top + 2, widths[i], 1});
+            at += widths[i] + 1;
+        }
+    }
     right = b.width - 1;
     {
         /* Find label and field, then Find/Copy/Save/Save all (32 columns),
          * go beside the tabs when a 12-column field fits there; otherwise on
          * the free line under the tabs, so nothing draws over a tab. */
-        int wide = right - x >= 48 + 6 + 12 + 32;
-        int row = wide ? top + 2 : top + 3, label_x = wide ? x + 48 : x;
+        int wide = right - x >= TABS_WIDTH + 1 + 6 + 12 + 32;
+        int row = wide ? top + 2 : top + 3, label_x = wide ? x + TABS_WIDTH + 1 : x;
         int find_x = label_x + 6, find_w = right - 32 - find_x;
         if (find_w < 1) find_w = 1;
         (void)xxwidgets_widget_set_rect(ui->save_all, (xxwidgets_rect){right - 10, row, 10, 1});
@@ -1137,6 +1637,7 @@ static void on_event(xxwidgets_app *app, const xxwidgets_event *e, void *user)
     }
     if (e->type == XXWIDGETS_EVENT_SHORTCUT) {
         ui->pending = e->value;
+        if (e->value == ACT_ELEMENT_MENU) ui->menu_x = ui->menu_y = -1; /* at the caret */
         return;
     }
     if (e->type == XXWIDGETS_EVENT_DROP_FILES && e->path_count && e->paths && e->paths[0]) {
@@ -1154,6 +1655,20 @@ static void on_event(xxwidgets_app *app, const xxwidgets_event *e, void *user)
     }
     if ((e->type == XXWIDGETS_EVENT_SELECT || e->type == XXWIDGETS_EVENT_ACTIVATE) && e->widget == ui->views[TAB_SYMBOLS]) {
         ui->pending = ACT_SYMBOL_SELECT;
+        return;
+    }
+    if (e->type == XXWIDGETS_EVENT_SELECT && e->widget == ui->views[TAB_SOURCE]) {
+        if (ui->pending == ACT_NONE) ui->pending = ACT_SOURCE_CARET;
+        return;
+    }
+    if (e->type == XXWIDGETS_EVENT_CONTEXT_MENU && e->widget == ui->views[TAB_SOURCE]) {
+        ui->menu_x = e->x;
+        ui->menu_y = e->y;
+        ui->pending = ACT_ELEMENT_MENU;
+        return;
+    }
+    if (e->type == XXWIDGETS_EVENT_ACTIVATE && e->widget == ui->views[TAB_ELEMENTS]) {
+        ui->pending = ACT_ELEMENT_ROW;
         return;
     }
     if (e->type == XXWIDGETS_EVENT_SELECT && e->widget == ui->views[TAB_DISASM]) {
@@ -1223,7 +1738,9 @@ static void run_pending(ui_state *ui)
         case ACT_FIND: (void)xxwidgets_widget_focus(ui->find); break;
         case ACT_FIND_NEXT: (void)find_next(ui); break;
         case ACT_TAB_SOURCE:
+        case ACT_TAB_IL:
         case ACT_TAB_DISASM:
+        case ACT_TAB_ELEMENTS:
         case ACT_TAB_INFO:
         case ACT_TAB_SYMBOLS:
             select_tab(ui, act - ACT_TAB_SOURCE);
@@ -1233,6 +1750,38 @@ static void run_pending(ui_state *ui)
         case ACT_SELECT: select_from_tree(ui); break;
         case ACT_SYMBOL_SELECT: select_symbol_row(ui); break;
         case ACT_DISASM_CARET: (void)link_disassembly_caret(ui); break;
+        case ACT_SOURCE_CARET: source_caret(ui); break;
+        case ACT_ELEMENT_MENU:
+            if (ui->tab == TAB_SOURCE) element_menu(ui);
+            break;
+        case ACT_ELEMENT_INFO:
+        case ACT_RENAME:
+        case ACT_SET_TYPE:
+        case ACT_ADD_PARAMETER:
+        case ACT_GO_DEFINITION:
+        case ACT_NEXT_REFERENCE: {
+            size_t element;
+            if (ui->tab != TAB_SOURCE || !ui->input || ui->unit == SIZE_MAX) {
+                set_status(ui, "Element actions work on the Python view (Alt+1).");
+                break;
+            }
+            element = caret_element(ui);
+            if (element == NO_ELEMENT) {
+                set_status(ui, "No element at the caret.");
+                break;
+            }
+            if (act == ACT_ELEMENT_INFO) show_element_info(ui, element);
+            else if (act == ACT_RENAME) ask_rename(ui, element);
+            else if (act == ACT_SET_TYPE) {
+                const cxpd_elem *e = cxpd_elem_at(ui->input, ui->unit, element);
+                ask_type(ui, element, e && e->kind == CXPD_ELEM_FUNCTION ? EDIT_RETURN : EDIT_TYPE);
+            } else if (act == ACT_ADD_PARAMETER) ask_add_parameter(ui, element);
+            else if (act == ACT_GO_DEFINITION) go_to_definition(ui, element);
+            else next_reference(ui, element);
+            break;
+        }
+        case ACT_ELEMENT_ROW: element_row(ui); break;
+        case ACT_REVERT: revert_edits(ui); break;
         default: break;
     }
 }
@@ -1242,11 +1791,15 @@ static int create_ui(ui_state *ui, int columns, int rows)
     xxwidgets_config config;
     static const char *const info_titles[] = {"Field", "Value"};
     static const char *const symbol_titles[SYMBOL_COLUMNS] = {"Address", "Size", "Name", "File", "First line"};
+    static const char *const element_titles[ELEMENT_COLUMNS] = {"Kind", "Path", "Refs", "Line", "Type", "GUID"};
     static const xxwidgets_shortcut shortcuts[] = {
         {"Ctrl+O", ACT_OPEN_FILE},       {"Ctrl+Shift+O", ACT_OPEN_FOLDER}, {"F5", ACT_RELOAD},          {"Ctrl+S", ACT_SAVE},
         {"Ctrl+Shift+S", ACT_SAVE_ALL},  {"Ctrl+Q", ACT_QUIT},              {"Ctrl+L", ACT_COPY_LINE},    {"Ctrl+Shift+C", ACT_COPY_VIEW},
-        {"Ctrl+F", ACT_FIND},            {"F3", ACT_FIND_NEXT},             {"Alt+1", ACT_TAB_SOURCE},    {"Alt+2", ACT_TAB_DISASM},
-        {"Alt+3", ACT_TAB_INFO},         {"Alt+4", ACT_TAB_SYMBOLS},        {"F1", ACT_ABOUT}};
+        {"Ctrl+F", ACT_FIND},            {"F3", ACT_FIND_NEXT},             {"Alt+1", ACT_TAB_SOURCE},    {"Alt+2", ACT_TAB_IL},
+        {"Alt+3", ACT_TAB_DISASM},       {"Alt+4", ACT_TAB_ELEMENTS},       {"Alt+5", ACT_TAB_INFO},      {"Alt+6", ACT_TAB_SYMBOLS},
+        {"F1", ACT_ABOUT},               {"F2", ACT_RENAME},                {"F12", ACT_GO_DEFINITION},   {"Shift+F12", ACT_NEXT_REFERENCE},
+        {"Ctrl+I", ACT_ELEMENT_INFO},    {"Ctrl+T", ACT_SET_TYPE},          {"Ctrl+Shift+P", ACT_ADD_PARAMETER}, {"Ctrl+E", ACT_ELEMENT_MENU},
+        {"Shift+F10", ACT_ELEMENT_MENU}};
     static const xxwidgets_menu_item menu[] = {
         {"File", "Open file...\tCtrl+O", ACT_OPEN_FILE, 1},
         {"File", "Open folder...\tCtrl+Shift+O", ACT_OPEN_FOLDER, 1},
@@ -1261,10 +1814,22 @@ static int create_ui(ui_state *ui, int columns, int rows)
         {"Edit", NULL, 0, 0},
         {"Edit", "Find\tCtrl+F", ACT_FIND, 1},
         {"Edit", "Find next\tF3", ACT_FIND_NEXT, 1},
-        {"View", "Source\tAlt+1", ACT_TAB_SOURCE, 1},
-        {"View", "Disassembly\tAlt+2", ACT_TAB_DISASM, 1},
-        {"View", "Info\tAlt+3", ACT_TAB_INFO, 1},
-        {"View", "Symbols\tAlt+4", ACT_TAB_SYMBOLS, 1},
+        {"View", "Python\tAlt+1", ACT_TAB_SOURCE, 1},
+        {"View", "IL (xxdecompiler)\tAlt+2", ACT_TAB_IL, 1},
+        {"View", "Disassembly (xxbyte)\tAlt+3", ACT_TAB_DISASM, 1},
+        {"View", "Elements\tAlt+4", ACT_TAB_ELEMENTS, 1},
+        {"View", "Info\tAlt+5", ACT_TAB_INFO, 1},
+        {"View", "Symbols\tAlt+6", ACT_TAB_SYMBOLS, 1},
+        {"Element", "Element menu\tCtrl+E", ACT_ELEMENT_MENU, 1},
+        {"Element", "Info\tCtrl+I", ACT_ELEMENT_INFO, 1},
+        {"Element", "Go to definition\tF12", ACT_GO_DEFINITION, 1},
+        {"Element", "Next reference\tShift+F12", ACT_NEXT_REFERENCE, 1},
+        {"Element", NULL, 0, 0},
+        {"Element", "Rename...\tF2", ACT_RENAME, 1},
+        {"Element", "Change type...\tCtrl+T", ACT_SET_TYPE, 1},
+        {"Element", "Add parameter...\tCtrl+Shift+P", ACT_ADD_PARAMETER, 1},
+        {"Element", NULL, 0, 0},
+        {"Element", "Revert edits of the unit", ACT_REVERT, 1},
         {"Help", "About\tF1", ACT_ABOUT, 1},
     };
     xxwidgets_rect rect = {0, 0, columns, rows};
@@ -1286,8 +1851,10 @@ static int create_ui(ui_state *ui, int columns, int rows)
     MAKE(load, XXWIDGETS_BUTTON, "Load");
     MAKE(tree, XXWIDGETS_TREEVIEW, "");
     MAKE(splitter, XXWIDGETS_SPLITTER, "");
-    MAKE(tabs[TAB_SOURCE], XXWIDGETS_BUTTON, "Source");
+    MAKE(tabs[TAB_SOURCE], XXWIDGETS_BUTTON, "Python");
+    MAKE(tabs[TAB_IL], XXWIDGETS_BUTTON, "IL");
     MAKE(tabs[TAB_DISASM], XXWIDGETS_BUTTON, "Disassembly");
+    MAKE(tabs[TAB_ELEMENTS], XXWIDGETS_BUTTON, "Elements");
     MAKE(tabs[TAB_INFO], XXWIDGETS_BUTTON, "Info");
     MAKE(tabs[TAB_SYMBOLS], XXWIDGETS_BUTTON, "Symbols");
     MAKE(find_label, XXWIDGETS_LABEL, "Find");
@@ -1303,6 +1870,7 @@ static int create_ui(ui_state *ui, int columns, int rows)
         return 0;
     }
     MAKE(views[TAB_SOURCE], XXWIDGETS_CODEVIEW, "");
+    MAKE(views[TAB_IL], XXWIDGETS_CODEVIEW, "");
     MAKE(views[TAB_DISASM], XXWIDGETS_CODEVIEW, "");
 #undef MAKE
     if (xxwidgets_codeview_set_highlighter(ui->views[TAB_SOURCE], xxwidgets_code_python_highlighter(), NULL) != XXWIDGETS_OK) return 0;
@@ -1310,8 +1878,10 @@ static int create_ui(ui_state *ui, int columns, int rows)
         (void)xxwidgets_codeview_set_line_numbers(ui->views[i], 1);
         (void)xxwidgets_codeview_set_tab_width(ui->views[i], 4);
     }
+    (void)xxwidgets_codeview_set_context_events(ui->views[TAB_SOURCE], 1);
     if (xxwidgets_table_create(ui->window, (xxwidgets_rect){1, 1, 20, 5}, info_titles, 2, &ui->views[TAB_INFO]) != XXWIDGETS_OK) return 0;
     if (xxwidgets_table_create(ui->window, (xxwidgets_rect){1, 1, 20, 5}, symbol_titles, SYMBOL_COLUMNS, &ui->views[TAB_SYMBOLS]) != XXWIDGETS_OK) return 0;
+    if (xxwidgets_table_create(ui->window, (xxwidgets_rect){1, 1, 20, 5}, element_titles, ELEMENT_COLUMNS, &ui->views[TAB_ELEMENTS]) != XXWIDGETS_OK) return 0;
     if (xxwidgets_widget_create(ui->app, ui->window, XXWIDGETS_LABEL, "", (xxwidgets_rect){1, rows - 1, columns - 2, 1}, &ui->status) != XXWIDGETS_OK) return 0;
     (void)xxwidgets_window_set_shortcuts(ui->window, shortcuts, sizeof(shortcuts) / sizeof(shortcuts[0]));
     if (ui->backend != XXWIDGETS_BACKEND_TUI) {
@@ -1340,9 +1910,13 @@ static void print_help(const char *name)
            "  --smoke-find TEXT   with --smoke-test: Find TEXT in the Source view\n"
            "  --version, --help\n"
            "Keys: Ctrl+O open, Ctrl+Shift+O folder, F5 reload, Ctrl+S save source,\n"
-           "      Ctrl+Shift+S save all, Alt+1/2/3/4 Source/Disassembly/Info/Symbols, Ctrl+F find,\n"
-           "      F3 next,\n"
-           "      Ctrl+L copy line, Ctrl+Shift+C copy view, F1 about, Ctrl+Q quit.\n",
+           "      Ctrl+Shift+S save all, Alt+1..6 Python/IL/Disassembly/Elements/Info/Symbols,\n"
+           "      Ctrl+F find, F3 next, Ctrl+L copy line, Ctrl+Shift+C copy view, F1 about,\n"
+           "      Ctrl+Q quit.\n"
+           "Elements (Python view): the name at the caret and all its references are\n"
+           "      highlighted; right click, Shift+F10 or Ctrl+E element menu, F2 rename,\n"
+           "      Ctrl+T change type, Ctrl+Shift+P add parameter, Ctrl+I info,\n"
+           "      F12 definition, Shift+F12 next reference.\n",
            CXPYTHONDECOMPILER_VERSION, name);
 }
 
@@ -1510,12 +2084,286 @@ static int smoke_symbols(ui_state *ui, size_t units)
     return 0;
 }
 
+/* Element checks on the first units: the model validates; the Python view
+ * has one token per name place and each token covers its element's name;
+ * putting the caret on every element highlights exactly its references and
+ * names it in the status line; its menu offers what applies; Go to
+ * definition / Next reference land on references; the Elements table has a
+ * row per element and activating one goes to its definition; the IL view is
+ * filled; renames (every element the check accepts, up to a limit), type,
+ * default, return-type and parameter edits are made through the same code
+ * as the dialogs, keep the highlight on the same GUID, and undoing them (or
+ * Revert) gives back the decompiled source byte for byte. Prints one
+ * "smoke-elements:" line. */
+static int smoke_fail(ui_state *ui, size_t unit, const char *format, ...)
+{
+    va_list args;
+    fprintf(stderr, "smoke: %s: elements: ", cxpd_unit_name(ui->input, unit));
+    va_start(args, format);
+    vfprintf(stderr, format, args);
+    va_end(args);
+    fputc('\n', stderr);
+    return 1;
+}
+
+static int same_source(ui_state *ui, size_t unit, const char *original)
+{
+    const char *now = cxpd_unit_source(ui->input, unit, NULL);
+    return now && !strcmp(now, original) && !strcmp(xxwidgets_codeview_text(ui->views[TAB_SOURCE]), original);
+}
+
+static size_t distinct_places(const cxpd_elem *e)
+{
+    size_t r, n = 0;
+    for (r = 0; r < e->ref_count; ++r)
+        if (!r || e->refs[r].offset != e->refs[r - 1].offset) ++n;
+    return n;
+}
+
+static int smoke_elements(ui_state *ui, size_t units)
+{
+    xxwidgets_widget *view = ui->views[TAB_SOURCE];
+    size_t unit, elements = 0, tokens = 0, highlighted = 0, menus = 0, renames = 0, types = 0, signatures = 0, reverts = 0, il_lines = 0, rows = 0, navigated = 0;
+    for (unit = 0; unit < units && unit < 4; ++unit) {
+        size_t count, i, t, budget;
+        const char *source, *text;
+        char *original;
+        cxpd_text problems;
+        select_node(ui, unit, 0);
+        select_tab(ui, TAB_SOURCE);
+        refresh_view(ui);
+        source = cxpd_unit_source(ui->input, unit, NULL);
+        if (!source) continue;
+        if (!(original = copy_string(source))) return 1;
+        count = cxpd_elem_count(ui->input, unit);
+        cxpd_text_init(&problems);
+        if (!count || cxpd_elem_validate(ui->input, unit, &problems)) {
+            fprintf(stderr, "%s", problems.data ? problems.data : "");
+            cxpd_text_free(&problems);
+            free(original);
+            return smoke_fail(ui, unit, "the model has %zu elements and does not validate", count);
+        }
+        cxpd_text_free(&problems);
+        elements += count;
+        /* tokens */
+        text = xxwidgets_codeview_text(view);
+        if (xxwidgets_codeview_token_count(view) != ui->token_count || (count > 1 && !ui->token_count)) {
+            free(original);
+            return smoke_fail(ui, unit, "%zu tokens in the view, %zu built", xxwidgets_codeview_token_count(view), ui->token_count);
+        }
+        for (t = 0; t < ui->token_count; ++t) {
+            const cxpd_elem *e = cxpd_elem_at(ui->input, unit, (size_t)ui->tokens[t].id - 1);
+            int anonymous = e && (e->kind == CXPD_ELEM_LAMBDA || e->kind == CXPD_ELEM_COMPREHENSION);
+            if (!e || (!anonymous && (ui->tokens[t].length != strlen(e->name) || memcmp(text + ui->tokens[t].offset, e->name, ui->tokens[t].length)))) {
+                free(original);
+                return smoke_fail(ui, unit, "token at byte %zu does not cover its element's name", ui->tokens[t].offset);
+            }
+        }
+        tokens += ui->token_count;
+        /* caret on each element: highlight, status, menu, navigation */
+        for (i = 1; i < count && i < 400; ++i) {
+            const cxpd_elem *e = cxpd_elem_at(ui->input, unit, i);
+            const char *items[24];
+            int ids[24];
+            size_t n, k, place = e->definition < e->ref_count ? e->definition : 0, caret;
+            char *status;
+            int has_rename = 0, named;
+            if (!e->ref_count) continue;
+            (void)xxwidgets_codeview_set_cursor(view, e->refs[place].offset);
+            source_caret(ui);
+            if (xxwidgets_codeview_highlight(view) != (uint64_t)i + 1 || xxwidgets_codeview_highlight_count(view) != distinct_places(e)) {
+                free(original);
+                return smoke_fail(ui, unit, "caret on %s highlights id %llu with %zu tokens, expected %zu", e->path,
+                                  (unsigned long long)xxwidgets_codeview_highlight(view), xxwidgets_codeview_highlight_count(view), distinct_places(e));
+            }
+            status = control_text(ui->status);
+            if (!status || !strstr(status, e->path) || !strstr(status, e->guid)) {
+                free(status);
+                free(original);
+                return smoke_fail(ui, unit, "the status line does not name %s", e->path);
+            }
+            free(status);
+            ++highlighted;
+            n = element_menu_items(ui, i, items, ids, 24);
+            named = e->kind != CXPD_ELEM_LAMBDA && e->kind != CXPD_ELEM_COMPREHENSION && e->kind != CXPD_ELEM_BUILTIN && e->kind != CXPD_ELEM_UNRESOLVED;
+            for (k = 0; k < n; ++k)
+                if (ids[k] == M_RENAME) has_rename = items[k][0] != '~';
+            if (!n || has_rename != named) {
+                free(original);
+                return smoke_fail(ui, unit, "the menu of %s %s rename", e->path, has_rename ? "offers" : "does not offer");
+            }
+            ++menus;
+            if (e->ref_count > 1) {
+                element_action(ui, i, M_NEXT);
+                caret = xxwidgets_codeview_cursor(view);
+                for (k = 0; k < e->ref_count; ++k)
+                    if (caret == e->refs[k].offset + e->refs[k].length) break;
+                if (k == e->ref_count || ui->tab != TAB_SOURCE) {
+                    free(original);
+                    return smoke_fail(ui, unit, "Next reference of %s left the caret at byte %zu", e->path, caret);
+                }
+                element_action(ui, i, M_DEFINITION);
+                if (xxwidgets_codeview_cursor(view) != e->refs[place].offset + e->refs[place].length) {
+                    free(original);
+                    return smoke_fail(ui, unit, "Go to definition of %s missed", e->path);
+                }
+                ++navigated;
+            }
+        }
+        /* IL and Elements views */
+        select_tab(ui, TAB_IL);
+        refresh_view(ui);
+        if (!view_lines(ui, TAB_IL) || strncmp(xxwidgets_codeview_text(ui->views[TAB_IL]), "# ", 2)) {
+            free(original);
+            return smoke_fail(ui, unit, "the IL view is empty");
+        }
+        il_lines += view_lines(ui, TAB_IL);
+        select_tab(ui, TAB_ELEMENTS);
+        refresh_view(ui);
+        if (xxwidgets_table_row_count(ui->views[TAB_ELEMENTS]) != count || strcmp(xxwidgets_table_cell(ui->views[TAB_ELEMENTS], 0, 0), "module")) {
+            free(original);
+            return smoke_fail(ui, unit, "the Elements table has %zu rows for %zu elements", xxwidgets_table_row_count(ui->views[TAB_ELEMENTS]), count);
+        }
+        rows += count;
+        for (i = count; i-- > 1;) {
+            const cxpd_elem *e = cxpd_elem_at(ui->input, unit, i);
+            if (!e->ref_count || e->definition >= e->ref_count) continue;
+            (void)xxwidgets_widget_set_value(ui->views[TAB_ELEMENTS], (int)i);
+            element_row(ui);
+            if (ui->tab != TAB_SOURCE || xxwidgets_codeview_highlight(view) != (uint64_t)i + 1 ||
+                xxwidgets_codeview_cursor(view) != e->refs[e->definition].offset + e->refs[e->definition].length) {
+                free(original);
+                return smoke_fail(ui, unit, "activating the Elements row of %s did not go to its definition", e->path);
+            }
+            break;
+        }
+        select_tab(ui, TAB_SOURCE);
+        refresh_view(ui);
+        /* renames through the UI's edit path, each undone */
+        budget = unit < 2 ? 60 : 8;
+        for (i = 1; i < cxpd_elem_count(ui->input, unit) && budget; ++i) {
+            const cxpd_elem *e = cxpd_elem_at(ui->input, unit, i);
+            char guid[CXPD_GUID_SIZE], name[256], fresh[64];
+            size_t now, r;
+            cxpd_text messages;
+            cxpd_text_init(&messages);
+            snprintf(fresh, sizeof(fresh), "zz_smoke_%zu", i);
+            if (cxpd_elem_rename_check(ui->input, unit, i, fresh, &messages) != CXPD_OK) {
+                cxpd_text_free(&messages);
+                continue;
+            }
+            cxpd_text_free(&messages);
+            snprintf(guid, sizeof(guid), "%s", e->guid);
+            snprintf(name, sizeof(name), "%s", e->name);
+            highlight_element(ui, i);
+            if (!edit_rename(ui, i, fresh, 0)) {
+                free(original);
+                return smoke_fail(ui, unit, "rename of %s to %s failed after its check passed", name, fresh);
+            }
+            now = cxpd_elem_find(ui->input, unit, guid);
+            e = now != NO_ELEMENT ? cxpd_elem_at(ui->input, unit, now) : NULL;
+            text = xxwidgets_codeview_text(view);
+            if (!e || strcmp(e->name, fresh) || strcmp(text, cxpd_unit_source(ui->input, unit, NULL)) || xxwidgets_codeview_highlight(view) != (uint64_t)now + 1 ||
+                !cxpd_unit_edited(ui->input, unit)) {
+                free(original);
+                return smoke_fail(ui, unit, "after renaming %s the view, the GUID or the highlight is wrong", name);
+            }
+            for (r = 0; r < e->ref_count; ++r)
+                if (memcmp(text + e->refs[r].offset, fresh, strlen(fresh))) {
+                    free(original);
+                    return smoke_fail(ui, unit, "reference %u:%u of the renamed %s does not read %s", (unsigned)e->refs[r].line, (unsigned)e->refs[r].column, name,
+                                      fresh);
+                }
+            if (!edit_rename(ui, now, name, 0) || !same_source(ui, unit, original)) {
+                free(original);
+                return smoke_fail(ui, unit, "renaming %s back did not restore the source", name);
+            }
+            ++renames;
+            --budget;
+        }
+        /* types, defaults and signatures (Python 3) */
+        if (cxpd_unit_release(ui->input, unit) >= 0x300) {
+            int typed = 0, signed_ = 0;
+            for (i = 1; i < cxpd_elem_count(ui->input, unit) && (!typed || !signed_); ++i) {
+                const cxpd_elem *e = cxpd_elem_at(ui->input, unit, i);
+                char guid[CXPD_GUID_SIZE], path[512];
+                size_t now;
+                snprintf(guid, sizeof(guid), "%s", e->guid);
+                snprintf(path, sizeof(path), "%s", e->path);
+                if (!typed && e->kind == CXPD_ELEM_PARAMETER && !e->type && !e->default_text && !(e->flags & (CXPD_ELEM_F_VARARGS | CXPD_ELEM_F_VARKW)) &&
+                    !strstr(e->path, "<lambda")) {
+                    if (!edit_element(ui, EDIT_TYPE, i, "list[int]", NULL, NULL, 0, 0)) {
+                        free(original);
+                        return smoke_fail(ui, unit, "setting the type of %s failed", path);
+                    }
+                    now = cxpd_elem_find(ui->input, unit, guid);
+                    e = now != NO_ELEMENT ? cxpd_elem_at(ui->input, unit, now) : NULL;
+                    if (!e || !e->type || strcmp(e->type, "list[int]") || !edit_element(ui, EDIT_TYPE, now, "", NULL, NULL, 0, 0) || !same_source(ui, unit, original)) {
+                        free(original);
+                        return smoke_fail(ui, unit, "the type of %s did not read back or undo", path);
+                    }
+                    ++types;
+                    typed = 1;
+                    continue;
+                }
+                if (!signed_ && e->kind == CXPD_ELEM_FUNCTION && !e->type && !(e->flags & CXPD_ELEM_F_REDEFINED) && !strchr(e->path, '<')) {
+                    char param[600];
+                    size_t added;
+                    if (!edit_element(ui, EDIT_RETURN, i, "str", NULL, NULL, 0, 0)) {
+                        free(original);
+                        return smoke_fail(ui, unit, "setting the return type of %s failed", path);
+                    }
+                    now = cxpd_elem_find(ui->input, unit, guid);
+                    if (now == NO_ELEMENT || !edit_element(ui, EDIT_ADD, now, "zz_flag", "bool", "False", 1, 0)) {
+                        free(original);
+                        return smoke_fail(ui, unit, "adding a parameter to %s failed", path);
+                    }
+                    snprintf(param, sizeof(param), "%s.zz_flag", path);
+                    added = cxpd_elem_find(ui->input, unit, param);
+                    if (added == NO_ELEMENT || !edit_element(ui, EDIT_DEFAULT, added, "True", NULL, NULL, 0, 0) ||
+                        (added = cxpd_elem_find(ui->input, unit, param)) == NO_ELEMENT || !cxpd_elem_at(ui->input, unit, added)->default_text ||
+                        strcmp(cxpd_elem_at(ui->input, unit, added)->default_text, "True") || !edit_element(ui, EDIT_REMOVE, added, NULL, NULL, NULL, 0, 0) ||
+                        (now = cxpd_elem_find(ui->input, unit, guid)) == NO_ELEMENT || !edit_element(ui, EDIT_RETURN, now, "", NULL, NULL, 0, 0) ||
+                        !same_source(ui, unit, original)) {
+                        free(original);
+                        return smoke_fail(ui, unit, "the signature edits of %s did not undo", path);
+                    }
+                    ++signatures;
+                    signed_ = 1;
+                }
+            }
+        }
+        /* Revert */
+        for (i = 1; i < cxpd_elem_count(ui->input, unit); ++i)
+            if (cxpd_elem_rename_check(ui->input, unit, i, "zz_revert", NULL) == CXPD_OK) {
+                if (!edit_rename(ui, i, "zz_revert", 0)) break;
+                revert_edits(ui);
+                if (cxpd_unit_edited(ui->input, unit) || !same_source(ui, unit, original)) {
+                    free(original);
+                    return smoke_fail(ui, unit, "Revert did not restore the decompiled source");
+                }
+                ++reverts;
+                break;
+            }
+        if (!same_source(ui, unit, original)) {
+            free(original);
+            return smoke_fail(ui, unit, "the source changed");
+        }
+        free(original);
+    }
+    printf("smoke-elements: %zu elements, %zu tokens, %zu highlighted, %zu menus, %zu navigated, %zu rows, il %zu lines, %zu renames, %zu type edits, "
+           "%zu signature edits, %zu reverts\n",
+           elements, tokens, highlighted, menus, navigated, rows, il_lines, renames, types, signatures, reverts);
+    select_tab(ui, TAB_SOURCE);
+    return 0;
+}
+
 /* Opens the input in a hidden window, selects every code object of the
  * first units, builds all three views for each, checks the Source code view,
  * optionally finds text and saves all sources, then closes. */
 static int smoke_test(ui_state *ui, const char *file, const char *output, const char *find_text)
 {
-    size_t units, unit, code, codes = 0, views = 0, rows[TAB_COUNT] = {0, 0, 0, 0};
+    size_t units, unit, code, codes = 0, views = 0, rows[TAB_COUNT] = {0};
     int tab, polls;
     if (!open_input(ui, file)) {
         fprintf(stderr, "smoke: cannot open %s\n", file);
@@ -1562,6 +2410,7 @@ static int smoke_test(ui_state *ui, const char *file, const char *output, const 
     }
     if (smoke_codeview(ui, units)) return 1;
     if (smoke_symbols(ui, units)) return 1;
+    if (smoke_elements(ui, units)) return 1;
     select_tab(ui, TAB_SOURCE);
     select_node(ui, 0, 0);
     refresh_view(ui);
@@ -1584,8 +2433,10 @@ static int smoke_test(ui_state *ui, const char *file, const char *output, const 
     }
     for (polls = 0; polls < 5; ++polls)
         if (xxwidgets_app_poll(ui->app, 10) != XXWIDGETS_OK) return 1;
-    printf("smoke: %s, %zu units, %zu code objects, %zu views, rows source %zu disassembly %zu info %zu symbols %zu, tree %zu nodes, first unit %s\n", file, units,
-           codes, views, rows[TAB_SOURCE], rows[TAB_DISASM], rows[TAB_INFO], rows[TAB_SYMBOLS], xxwidgets_treeview_count(ui->tree),
+    printf("smoke: %s, %zu units, %zu code objects, %zu views, rows source %zu disassembly %zu info %zu symbols %zu il %zu elements %zu, tree %zu nodes, "
+           "first unit %s\n",
+           file, units, codes, views, rows[TAB_SOURCE], rows[TAB_DISASM], rows[TAB_INFO], rows[TAB_SYMBOLS], rows[TAB_IL], rows[TAB_ELEMENTS],
+           xxwidgets_treeview_count(ui->tree),
            cxpd_outcome_name(cxpd_unit_outcome(ui->input, 0)));
     return 0;
 }
@@ -1676,6 +2527,8 @@ done:
     free(ui.item_text);
     free(ui.markers);
     free(ui.dis_addresses);
+    free(ui.tokens);
+    free(ui.row_elements);
     if (ui.window) (void)xxwidgets_widget_destroy(ui.window);
     if (ui.app) (void)xxwidgets_app_destroy(ui.app);
     return result;

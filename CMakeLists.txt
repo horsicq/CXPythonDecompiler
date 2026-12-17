@@ -122,7 +122,7 @@ function(cxpythondecompiler_configure target)
     endif()
 endfunction()
 
-add_library(cxpythondecompiler_core STATIC src/core.c src/core.h)
+add_library(cxpythondecompiler_core STATIC src/core.c src/core.h src/elements.c src/elements.h src/core_private.h)
 target_include_directories(cxpythondecompiler_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(cxpythondecompiler_core PUBLIC xxdecompiler::xxdecompiler xxsymbols::xxsymbols xxbyte::xxbyte xxfclib::xxfclib)
 cxpythondecompiler_configure(cxpythondecompiler_core)
@@ -248,6 +248,12 @@ if(BUILD_TESTING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/private_tests/cli.py" "$<TARGET_FILE:CXPythonDecompiler>"
                 "${CXPYTHONDECOMPILER_FIXTURES}" "${CMAKE_BINARY_DIR}/tests/cli")
             set_tests_properties(cxpythondecompiler.cli PROPERTIES TIMEOUT 300)
+        endif()
+        if(EXISTS "${CXPYTHONDECOMPILER_PYTHON}" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/private_tests/elements.py")
+            add_test(NAME cxpythondecompiler.elements COMMAND "${CXPYTHONDECOMPILER_PYTHON}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/private_tests/elements.py" "$<TARGET_FILE:CXPythonDecompiler>"
+                "${CXPYTHONDECOMPILER_FIXTURES}")
+            set_tests_properties(cxpythondecompiler.elements PROPERTIES TIMEOUT 300)
         endif()
     endif()
     if(CXPYTHONDECOMPILER_BUILD_TUI)

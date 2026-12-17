@@ -4,6 +4,7 @@
  * library's fallback marking is kept in the source and reported per unit on
  * stderr; only units the library proves complete count as proven. */
 #include "core.h"
+#include "elements.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -36,7 +37,17 @@ typedef struct cli_options {
     int symbols, lines, addr2line, line2addr;
     uint64_t *queries; /* --addr2line offsets / --line2addr lines */
     size_t query_count;
+    /* elements: listing, info, IL, validation and edits (applied in order) */
+    int elements, il, xxbyte_listing, validate;
+    const char *element_info;
+    struct cli_edit {
+        int op;
+        const char *key, *value;
+    } *edits;
+    size_t edit_count;
 } cli_options;
+
+enum { EDIT_RENAME = 1, EDIT_RENAME_CHECK, EDIT_SET_TYPE, EDIT_SET_RETURN, EDIT_SET_DEFAULT, EDIT_ADD_PARAM, EDIT_ADD_KWPARAM, EDIT_REMOVE_PARAM };
 
 typedef struct cli_state {
     cli_options *options;
@@ -77,6 +88,23 @@ static void help(FILE *stream)
             "  --line-comments    add the decompiler's original line metadata comments to the\n"
             "                     source (formerly --lines)\n"
             "  -q, --quiet        no per-unit status lines on standard error\n"
+            "\nElements (every name of the decompiled source has a stable GUID; KEY is a GUID\n"
+            "or a path such as outer.inner.x as --elements shows it; one unit only for edits):\n"
+            "  --elements         every element: GUID, kind, path, references, line (--json)\n"
+            "  --element-info KEY kind, scope, flags, type, references of one element (--json)\n"
+            "  --il               the xxdecompiler intermediate language of each unit\n"
+            "  --xxbyte           xxbyte's own listing of each .pyc (xxbyte_disasm_file)\n"
+            "  --validate         self-check of each unit's element model (exit 1 on problems)\n"
+            "  --rename KEY NEW   rename an element and all its references (checked, verified)\n"
+            "  --rename-check KEY NEW   only report whether the rename is possible\n"
+            "  --set-type KEY TYPE      annotation of a parameter or variable, return type of a\n"
+            "                     function (\"\" removes it)\n"
+            "  --set-return KEY TYPE    return annotation of a function\n"
+            "  --set-default KEY VALUE  default of a parameter (\"\" removes it)\n"
+            "  --add-param FUNC SPEC    add a parameter; SPEC is name[:type][=default]\n"
+            "  --add-kwparam FUNC SPEC  add a keyword-only parameter\n"
+            "  --remove-param KEY       remove an unused parameter\n"
+            "  After edits the edited source is printed (or written with -o).\n"
             "  --help, --version\n\n"
             "Code objects the decompiler cannot prove are kept as marked fallbacks (comments\n"
             "starting with \"# INCOMPLETE\" / \"# FALLBACK\"); they are never shown as recovered\n"
@@ -139,7 +167,8 @@ static int parse(int argc, char **argv, cli_options *options)
     memset(options, 0, sizeof(*options));
     options->inputs = (const char **)calloc((size_t)(argc > 0 ? argc : 1), sizeof(char *));
     options->queries = (uint64_t *)calloc((size_t)(argc > 0 ? argc : 1), sizeof(uint64_t));
-    if (!options->inputs || !options->queries) {
+    options->edits = (struct cli_edit *)calloc((size_t)(argc > 0 ? argc : 1), sizeof(struct cli_edit));
+    if (!options->inputs || !options->queries || !options->edits) {
         fputs("cxpythondecompiler: out of memory\n", stderr);
         return -1;
     }
@@ -204,6 +233,27 @@ static int parse(int argc, char **argv, cli_options *options)
                 fprintf(stderr, "cxpythondecompiler: --magic needs a CPython magic number 1..65535, not '%s'\n", value);
                 return -1;
             }
+        } else if (!strcmp(arg, "--elements")) options->elements = 1;
+        else if (!strcmp(arg, "--il")) options->il = 1;
+        else if (!strcmp(arg, "--xxbyte")) options->xxbyte_listing = 1;
+        else if (!strcmp(arg, "--validate")) options->validate = 1;
+        else if (!strcmp(arg, "--element-info")) {
+            if (++i >= argc) goto missing;
+            options->element_info = argv[i];
+        } else if (!strcmp(arg, "--remove-param")) {
+            if (++i >= argc) goto missing;
+            options->edits[options->edit_count].op = EDIT_REMOVE_PARAM;
+            options->edits[options->edit_count++].key = argv[i];
+        } else if (!strcmp(arg, "--rename") || !strcmp(arg, "--rename-check") || !strcmp(arg, "--set-type") || !strcmp(arg, "--set-return") ||
+                   !strcmp(arg, "--set-default") || !strcmp(arg, "--add-param") || !strcmp(arg, "--add-kwparam")) {
+            struct cli_edit *edit = &options->edits[options->edit_count];
+            if (i + 2 >= argc) goto missing;
+            edit->op = !strcmp(arg, "--rename") ? EDIT_RENAME : !strcmp(arg, "--rename-check") ? EDIT_RENAME_CHECK : !strcmp(arg, "--set-type") ? EDIT_SET_TYPE
+                       : !strcmp(arg, "--set-return") ? EDIT_SET_RETURN : !strcmp(arg, "--set-default") ? EDIT_SET_DEFAULT : !strcmp(arg, "--add-param") ? EDIT_ADD_PARAM
+                                                                                                                   : EDIT_ADD_KWPARAM;
+            edit->key = argv[++i];
+            edit->value = argv[++i];
+            ++options->edit_count;
         } else {
             fprintf(stderr, "cxpythondecompiler: unknown option %s (see --help)\n", arg);
             return -1;
@@ -217,12 +267,20 @@ static int parse(int argc, char **argv, cli_options *options)
         fputs("cxpythondecompiler: no input (see --help)\n", stderr);
         return -1;
     }
-    if (options->json && !options->list && !options->info && !options->symbols && !options->lines) {
-        fputs("cxpythondecompiler: --json applies to --list, --info, --symbols and --lines\n", stderr);
+    if (options->json && !options->list && !options->info && !options->symbols && !options->lines && !options->elements && !options->element_info) {
+        fputs("cxpythondecompiler: --json applies to --list, --info, --symbols, --lines, --elements and --element-info\n", stderr);
         return -1;
     }
-    if (options->list + options->info + options->disasm + options->symbols + options->lines + options->addr2line + options->line2addr > 1) {
-        fputs("cxpythondecompiler: choose one of --list, --info, --disasm, --symbols, --lines, --addr2line and --line2addr\n", stderr);
+    if (options->list + options->info + options->disasm + options->symbols + options->lines + options->addr2line + options->line2addr + options->elements +
+            options->il + options->xxbyte_listing + options->validate + (options->element_info != NULL) + (options->edit_count != 0) >
+        1) {
+        fputs("cxpythondecompiler: choose one of --list, --info, --disasm, --symbols, --lines, --addr2line, --line2addr, --elements, --element-info, --il,\n"
+              "  --xxbyte, --validate and the edit options\n",
+              stderr);
+        return -1;
+    }
+    if ((options->edit_count || options->element_info) && options->input_count != 1) {
+        fputs("cxpythondecompiler: --element-info and edits take one input\n", stderr);
         return -1;
     }
     if (options->lines && options->output) {
@@ -707,6 +765,134 @@ static void decompile_unit(cli_state *state, cxpd_input *input, size_t unit)
     cxpd_unit_forget(input, unit); /* keep memory flat over big folders */
 }
 
+/* "name[:type][=default]" at depth 0 */
+static void split_spec(const char *spec, char *name, char *type, char *value, size_t size)
+{
+    size_t i, n = strlen(spec), colon = n, eq = n;
+    int depth = 0;
+    for (i = 0; i < n; ++i) {
+        char c = spec[i];
+        if (c == '(' || c == '[' || c == '{') ++depth;
+        else if (c == ')' || c == ']' || c == '}') --depth;
+        else if (!depth && c == ':' && colon == n && eq == n) colon = i;
+        else if (!depth && c == '=' && eq == n) eq = i;
+    }
+    snprintf(name, size, "%.*s", (int)(colon < eq ? colon : eq), spec);
+    if (colon < eq) snprintf(type, size, "%.*s", (int)(eq - colon - 1), spec + colon + 1);
+    else type[0] = 0;
+    if (eq < n) snprintf(value, size, "%s", spec + eq + 1);
+    else value[0] = 0;
+    /* trim the name */
+    for (i = strlen(name); i > 0 && (name[i - 1] == ' ' || name[i - 1] == '\t'); --i) name[i - 1] = 0;
+    while (name[0] == ' ') memmove(name, name + 1, strlen(name));
+}
+
+static void print_messages(cxpd_text *messages)
+{
+    if (messages->size) fwrite(messages->data, 1, messages->size, stderr);
+    messages->size = 0;
+    if (messages->data) messages->data[0] = 0;
+}
+
+static void elements_unit(cli_state *state, cxpd_input *input, size_t unit)
+{
+    cli_options *options = state->options;
+    cxpd_text out, messages;
+    char error[512];
+    size_t i;
+    cxpd_text_init(&out);
+    cxpd_text_init(&messages);
+    if (options->il) {
+        if (state->total_units > 1) cxpd_text_printf(&out, "%s# ==== %s ====\n", state->printed_units++ ? "\n" : "", cxpd_unit_name(input, unit));
+        if (cxpd_unit_il(input, unit, &out) != CXPD_OK) worse(state, EXIT_PARTIAL);
+        print_text(state, &out);
+        cxpd_text_free(&out);
+        return;
+    }
+    if (options->xxbyte_listing) {
+        if (state->total_units > 1) cxpd_text_printf(&out, "%s# ==== %s ====\n", state->printed_units++ ? "\n" : "", cxpd_unit_name(input, unit));
+        if (cxpd_unit_xxbyte_listing(input, unit, &out) != CXPD_OK) worse(state, EXIT_PARTIAL);
+        print_text(state, &out);
+        cxpd_text_free(&out);
+        return;
+    }
+    if (cxpd_elem_build(input, unit, error, sizeof(error)) != CXPD_OK) {
+        fprintf(stderr, "failed: %s: %s\n", cxpd_unit_name(input, unit), error[0] ? error : "no element model");
+        worse(state, EXIT_PARTIAL);
+        return;
+    }
+    if (options->elements) {
+        if (options->json) {
+            if (state->printed_units++) cxpd_text_puts(&state->json, ",");
+            cxpd_text_puts(&state->json, "{\"name\":");
+            cxpd_text_json(&state->json, cxpd_unit_name(input, unit));
+            cxpd_text_puts(&state->json, ",\"elements\":");
+            cxpd_elem_list(input, unit, 1, &state->json);
+            cxpd_text_puts(&state->json, "}");
+        } else {
+            if (state->total_units > 1) cxpd_text_printf(&out, "%s# ==== %s ====\n", state->printed_units++ ? "\n" : "", cxpd_unit_name(input, unit));
+            cxpd_elem_list(input, unit, 0, &out);
+        }
+    } else if (options->validate) {
+        size_t problems = cxpd_elem_validate(input, unit, &out);
+        cxpd_text_printf(&out, "%s: %zu elements, %zu problem%s\n", cxpd_unit_name(input, unit), cxpd_elem_count(input, unit), problems, problems == 1 ? "" : "s");
+        if (problems) worse(state, EXIT_PARTIAL);
+    } else if (options->element_info) {
+        size_t element = cxpd_elem_find(input, unit, options->element_info);
+        if (element != CXPD_NO_ELEMENT) {
+            ++state->named_found;
+            if (options->json) {
+                if (state->printed_units++) cxpd_text_puts(&state->json, ",");
+                cxpd_elem_info(input, unit, element, 1, &state->json);
+            } else
+                cxpd_elem_info(input, unit, element, 0, &out);
+        }
+    } else if (options->edit_count) {
+        int changed = 0, failed = 0;
+        for (i = 0; i < options->edit_count && !failed; ++i) {
+            const struct cli_edit *edit = &options->edits[i];
+            size_t element = cxpd_elem_find(input, unit, edit->key);
+            cxpd_status status;
+            char name[512], type[512], value[512];
+            if (element == CXPD_NO_ELEMENT) {
+                fprintf(stderr, "error: no element %s in %s\n", edit->key, cxpd_unit_name(input, unit));
+                failed = 1;
+                break;
+            }
+            ++state->named_found;
+            switch (edit->op) {
+                case EDIT_RENAME: status = cxpd_elem_rename(input, unit, element, edit->value, &messages); break;
+                case EDIT_RENAME_CHECK:
+                    status = cxpd_elem_rename_check(input, unit, element, edit->value, &messages);
+                    if (status == CXPD_OK) fprintf(stderr, "ok: %s can be renamed to %s\n", edit->key, edit->value);
+                    break;
+                case EDIT_SET_TYPE: status = cxpd_elem_set_type(input, unit, element, edit->value, &messages); break;
+                case EDIT_SET_RETURN: status = cxpd_elem_set_return_type(input, unit, element, edit->value, &messages); break;
+                case EDIT_SET_DEFAULT: status = cxpd_elem_set_default(input, unit, element, edit->value, &messages); break;
+                case EDIT_REMOVE_PARAM: status = cxpd_elem_remove_parameter(input, unit, element, &messages); break;
+                default:
+                    split_spec(edit->value, name, type, value, sizeof(name));
+                    status = cxpd_elem_add_parameter(input, unit, element, name, type[0] ? type : NULL, value[0] ? value : NULL, edit->op == EDIT_ADD_KWPARAM,
+                                                     &messages);
+                    break;
+            }
+            print_messages(&messages);
+            if (status != CXPD_OK) failed = 1;
+            else if (edit->op != EDIT_RENAME_CHECK) changed = 1;
+        }
+        if (failed) worse(state, EXIT_INPUT);
+        if (changed && !failed) {
+            int only_checks = 1;
+            for (i = 0; i < options->edit_count; ++i)
+                if (options->edits[i].op != EDIT_RENAME_CHECK) only_checks = 0;
+            if (!only_checks) decompile_unit(state, input, unit);
+        }
+    }
+    print_text(state, &out);
+    cxpd_text_free(&out);
+    cxpd_text_free(&messages);
+}
+
 static int run(cli_options *options)
 {
     cli_state state;
@@ -729,11 +915,12 @@ static int run(cli_options *options)
         state.total_units += cxpd_unit_count(inputs[i]);
         if (!cxpd_unit_count(inputs[i]) && !options->quiet) fprintf(stderr, "warning: %s: no Python units found\n", options->inputs[i]);
     }
-    if (options->json) cxpd_text_puts(&state.json, "{\"inputs\":[");
+    if (options->json && (options->elements || options->element_info)) cxpd_text_puts(&state.json, "[");
+    else if (options->json) cxpd_text_puts(&state.json, "{\"inputs\":[");
     for (i = 0; i < options->input_count; ++i) {
         cxpd_input *input = inputs[i];
         if (!input) continue;
-        if (options->json) {
+        if (options->json && !(options->elements || options->element_info)) {
             if (state.json_inputs++) cxpd_text_puts(&state.json, ",");
             cxpd_text_puts(&state.json, "{\"path\":");
             cxpd_text_json(&state.json, cxpd_path(input));
@@ -748,20 +935,34 @@ static int run(cli_options *options)
             else if (options->lines) lines_unit(&state, input, unit, unit);
             else if (options->addr2line || options->line2addr) query_unit(&state, input, unit);
             else if (options->disasm) disasm_unit(&state, input, unit);
+            else if (options->elements || options->element_info || options->il || options->xxbyte_listing || options->validate || options->edit_count)
+                elements_unit(&state, input, unit);
             else decompile_unit(&state, input, unit);
         }
-        if (options->json) cxpd_text_puts(&state.json, "]}");
+        if (options->json && !(options->elements || options->element_info)) cxpd_text_puts(&state.json, "]}");
     }
     if ((options->addr2line || options->line2addr) && state.total_units != 1 && state.total_units) {
         fprintf(stderr, "cxpythondecompiler: --addr2line and --line2addr need one unit; %s has %zu\n", options->inputs[0], state.total_units);
         worse(&state, EXIT_INPUT);
+    }
+    if ((options->element_info || options->edit_count) && !state.named_found && state.total_units) {
+        fprintf(stderr, "cxpythondecompiler: no element %s (use a GUID or a path shown by --elements)\n",
+                options->element_info ? options->element_info : options->edits[0].key);
+        worse(&state, EXIT_INPUT);
+    }
+    if ((options->edit_count) && state.total_units != 1 && state.total_units) {
+        fprintf(stderr, "cxpythondecompiler: edits need one unit; %s has %zu\n", options->inputs[0], state.total_units);
+        worse(&state, EXIT_USAGE);
     }
     if ((options->info_name || options->disasm_name || options->lines_name) && !state.named_found && state.total_units) {
         fprintf(stderr, "cxpythondecompiler: no code object named %s (use the qualname or name shown by --list)\n",
                 options->info_name ? options->info_name : options->disasm_name ? options->disasm_name : options->lines_name);
         worse(&state, EXIT_INPUT);
     }
-    if (options->json) {
+    if (options->json && (options->elements || options->element_info)) {
+        cxpd_text_puts(&state.json, "]\n");
+        print_text(&state, &state.json);
+    } else if (options->json) {
         cxpd_text_puts(&state.json, "]}\n");
         print_text(&state, &state.json);
     }
@@ -782,11 +983,13 @@ static int run_arguments(int argc, char **argv)
     if (parsed) {
         free((void *)options.inputs);
         free(options.queries);
+        free(options.edits);
         return parsed > 0 ? EXIT_PROVEN : EXIT_USAGE;
     }
     code = run(&options);
     free((void *)options.inputs);
     free(options.queries);
+    free(options.edits);
     return code;
 }
 

@@ -9,9 +9,13 @@
 #endif
 #endif
 #include "core.h"
+#include "core_private.h"
+#include "elements.h"
 
 #include <xxbyte/xxbyte.h>
 #include <xxbyte/xxbyte_python.h>
+#include <xxbyte/xxbyte_xxfc.h>
+#include <xxdecompiler/xxdecompiler_mode.h>
 #include <xxdecompiler/xxdecompiler_python.h>
 #include <xxfclib/algo/store/xx_store.h>
 #include <xxsymbols/xxsym_query.h>
@@ -66,6 +70,10 @@ typedef struct cxpd_unit {
     size_t source_size;
     size_t structured, fallback, failed;
     char diagnostic[256];
+    /* edits (elements.c): the decompiled source kept for revert, the model */
+    char *original_source;
+    size_t original_size, edits;
+    void *model;
     /* symbols and line rows: an xxsymbols module over data (not copied) */
     xxsym_module *symbols;
     int symbols_tried;
@@ -532,6 +540,8 @@ static void free_unit(cxpd_unit *unit)
     free(unit->dis_begin);
     free(unit->dis_end);
     free(unit->source);
+    free(unit->original_source);
+    cxpd__model_free(unit->model);
     free(unit->name);
     free(unit->path);
 }
@@ -1002,6 +1012,9 @@ void cxpd_unit_forget(cxpd_input *input, size_t index)
     size_t i;
     if (!input || index >= input->count) return;
     unit = &input->units[index];
+    if (unit->edits) return; /* edited source stays */
+    cxpd__model_free(unit->model);
+    unit->model = NULL;
     free(unit->source);
     unit->source = NULL;
     unit->source_size = 0;
@@ -1925,6 +1938,10 @@ long cxpd_source_line(const cxpd_input *input, size_t index, size_t code)
     source = unit->source;
     if (!source || code >= unit->code_count) return -1;
     if (code == 0) return 0;
+    if (unit->model) {
+        long known = cxpd__model_code_line(unit->model, code);
+        if (known != -2) return known;
+    }
     for (c = code; c != CXPD_NO_PARENT && c != 0 && c < unit->code_count && depth < 64; c = unit->codes[c].parent) chain[depth++] = c;
     /* walk from the outermost definition inwards */
     for (k = depth; k-- > 0;) {
@@ -2199,4 +2216,298 @@ cxpd_status cxpd_write_source(cxpd_input *input, size_t index, const char *direc
     ++input->written_count;
     if (written && written_size) snprintf(written, written_size, "%s", relative);
     return CXPD_OK;
+}
+
+/* ------------------------------------------------------ elements support */
+
+static char **name_list(xxbyte_python_file *file, size_t index, uint32_t kind, size_t first, size_t count, const uint8_t *kinds, size_t kind_count,
+                        uint8_t want, uint8_t reject, size_t *out_count)
+{
+    char **list = (char **)calloc(count ? count : 1, sizeof(char *));
+    char text[CXPD_NAME_MAX];
+    size_t i, n = 0;
+    if (!list) return NULL;
+    for (i = 0; i < count; ++i) {
+        if (kinds) {
+            uint8_t k = first + i < kind_count ? kinds[first + i] : 0;
+            if (want && !(k & want)) continue;
+            if (reject && (k & reject)) continue;
+        }
+        xxbyte_python_name_text(file, index, kind, (int64_t)(first + i), text, sizeof(text));
+        if (!(list[n] = copy_string(text))) break;
+        ++n;
+    }
+    *out_count = n;
+    return list;
+}
+
+static void free_names(char **list, size_t count)
+{
+    size_t i;
+    if (!list) return;
+    for (i = 0; i < count; ++i) free(list[i]);
+    free(list);
+}
+
+void cxpd__facts_free(cxpd_facts *facts, size_t count)
+{
+    size_t i;
+    if (!facts) return;
+    for (i = 0; i < count; ++i) {
+        free(facts[i].qualname);
+        free_names(facts[i].locals, facts[i].local_count);
+        free_names(facts[i].cells, facts[i].cell_count);
+        free_names(facts[i].frees, facts[i].free_count);
+        free_names(facts[i].names, facts[i].name_count);
+    }
+    free(facts);
+}
+
+/* CPython 3.11+ locals-plus kinds */
+#define CXPD_FAST_LOCAL 0x20u
+#define CXPD_FAST_CELL 0x40u
+#define CXPD_FAST_FREE 0x80u
+
+cxpd_status cxpd__unit_facts(cxpd_input *input, size_t index, cxpd_facts **out, size_t *out_count)
+{
+    cxpd_unit *unit;
+    cxpd_facts *facts;
+    size_t i;
+    char error[256];
+    *out = NULL;
+    *out_count = 0;
+    if (!input || index >= input->count) return CXPD_INVALID;
+    unit = &input->units[index];
+    if (cxpd_unit_load(input, index, error, sizeof(error)) != CXPD_OK || !unit->code_count) return CXPD_INPUT_ERROR;
+    facts = (cxpd_facts *)calloc(unit->code_count, sizeof(*facts));
+    if (!facts) return CXPD_NO_MEMORY;
+    for (i = 0; i < unit->code_count; ++i) {
+        cxpd_facts *f = &facts[i];
+        xxbyte_python_code_object object;
+        f->code = i;
+        f->qualname = copy_string(unit->codes[i].qualname);
+        f->flags = unit->codes[i].flags;
+        if (!unit->file) continue; /* archive members: names only */
+        memset(&object, 0, sizeof(object));
+        if (xxbyte_python_get_code(unit->file, i, &object) != XXBYTE_STATUS_OK) continue;
+        f->argcount = object.argcount;
+        f->posonly = object.posonlyargcount;
+        f->kwonly = object.kwonlyargcount;
+        f->names = name_list(unit->file, i, XXBYTE_INDEX_NAME, 0, object.name_count, NULL, 0, 0, 0, &f->name_count);
+        if (unit->release >= XXBYTE_PYTHON_MODE(3, 11)) {
+            xxbyte_python_object kinds_object = 0;
+            const uint8_t *kinds = NULL;
+            size_t kind_count = 0;
+            if (xxbyte_python_code_member(unit->file, i, XXBYTE_PYTHON_CODE_LOCALSPLUS_KINDS, &kinds_object) == XXBYTE_STATUS_OK && kinds_object) {
+                xxbyte_python_object_desc desc;
+                if (xxbyte_python_object_info(unit->file, kinds_object, &desc) == XXBYTE_STATUS_OK && desc.count &&
+                    xxbyte_python_string_bytes(unit->file, kinds_object, 0, desc.count, &kinds) == XXBYTE_STATUS_OK)
+                    kind_count = desc.count;
+            }
+            if (!kinds) continue;
+            f->locals = name_list(unit->file, i, XXBYTE_INDEX_LOCAL, 0, object.fast_count, kinds, kind_count, CXPD_FAST_LOCAL, CXPD_FAST_FREE, &f->local_count);
+            f->cells = name_list(unit->file, i, XXBYTE_INDEX_LOCAL, 0, object.fast_count, kinds, kind_count, CXPD_FAST_CELL, 0, &f->cell_count);
+            f->frees = name_list(unit->file, i, XXBYTE_INDEX_LOCAL, 0, object.fast_count, kinds, kind_count, CXPD_FAST_FREE, 0, &f->free_count);
+        } else {
+            f->locals = name_list(unit->file, i, XXBYTE_INDEX_LOCAL, 0, object.local_count, NULL, 0, 0, 0, &f->local_count);
+            f->cells = name_list(unit->file, i, XXBYTE_INDEX_FREE, 0, object.cell_count, NULL, 0, 0, 0, &f->cell_count);
+            f->frees = name_list(unit->file, i, XXBYTE_INDEX_FREE, object.cell_count, object.free_count, NULL, 0, 0, 0, &f->free_count);
+        }
+    }
+    *out = facts;
+    *out_count = unit->code_count;
+    return CXPD_OK;
+}
+
+void **cxpd__unit_model(cxpd_input *input, size_t index)
+{
+    return input && index < input->count ? &input->units[index].model : NULL;
+}
+
+void cxpd__unit_set_source(cxpd_input *input, size_t index, char *source, size_t size)
+{
+    cxpd_unit *unit = &input->units[index];
+    if (!unit->original_source) {
+        unit->original_source = unit->source;
+        unit->original_size = unit->source_size;
+    } else free(unit->source);
+    unit->source = source;
+    unit->source_size = size;
+    ++unit->edits;
+}
+
+const char *cxpd__unit_original_source(const cxpd_input *input, size_t index, size_t *size)
+{
+    const cxpd_unit *unit = &input->units[index];
+    if (unit->original_source) {
+        *size = unit->original_size;
+        return unit->original_source;
+    }
+    *size = unit->source_size;
+    return unit->source;
+}
+
+int cxpd_unit_edited(const cxpd_input *input, size_t index)
+{
+    return input && index < input->count && input->units[index].edits != 0;
+}
+
+size_t cxpd_unit_edit_count(const cxpd_input *input, size_t index)
+{
+    return input && index < input->count ? input->units[index].edits : 0;
+}
+
+cxpd_status cxpd_unit_revert(cxpd_input *input, size_t index)
+{
+    cxpd_unit *unit;
+    if (!input || index >= input->count) return CXPD_INVALID;
+    unit = &input->units[index];
+    if (!unit->original_source) return CXPD_OK;
+    free(unit->source);
+    unit->source = unit->original_source;
+    unit->source_size = unit->original_size;
+    unit->original_source = NULL;
+    unit->original_size = 0;
+    unit->edits = 0;
+    cxpd__model_free(unit->model);
+    unit->model = NULL;
+    return CXPD_OK;
+}
+
+const uint8_t *cxpd__unit_bytes(cxpd_input *input, size_t index, size_t *size, int *marshal)
+{
+    cxpd_unit *unit;
+    char error[256];
+    *size = 0;
+    *marshal = 0;
+    if (!input || index >= input->count || input->kind == CXPD_INPUT_ARCHIVE) return NULL;
+    unit = &input->units[index];
+    if (!read_unit_bytes(unit, error, sizeof(error))) return NULL;
+    *size = unit->size;
+    *marshal = input->kind == CXPD_INPUT_MARSHAL;
+    return unit->data;
+}
+
+static xxdecompiler_mode il_mode(uint32_t release)
+{
+    switch (release) {
+        case XXBYTE_PYTHON_MODE(2, 7): return XXDECOMPILER_MODE_PYTHON_27;
+        case XXBYTE_PYTHON_MODE(3, 6): return XXDECOMPILER_MODE_PYTHON_36;
+        case XXBYTE_PYTHON_MODE(3, 7): return XXDECOMPILER_MODE_PYTHON_37;
+        case XXBYTE_PYTHON_MODE(3, 8): return XXDECOMPILER_MODE_PYTHON_38;
+        case XXBYTE_PYTHON_MODE(3, 9): return XXDECOMPILER_MODE_PYTHON_39;
+        case XXBYTE_PYTHON_MODE(3, 10): return XXDECOMPILER_MODE_PYTHON_310;
+        case XXBYTE_PYTHON_MODE(3, 11): return XXDECOMPILER_MODE_PYTHON_311;
+        case XXBYTE_PYTHON_MODE(3, 12): return XXDECOMPILER_MODE_PYTHON_312;
+        case XXBYTE_PYTHON_MODE(3, 13): return XXDECOMPILER_MODE_PYTHON_313;
+        case XXBYTE_PYTHON_MODE(3, 14): return XXDECOMPILER_MODE_PYTHON_314;
+        default: return XXDECOMPILER_MODE_INVALID;
+    }
+}
+
+static const char *il_kind_name(xxdecompiler_il_node_kind kind)
+{
+    switch (kind) {
+        case XXDECOMPILER_IL_NODE_BLANK: return "BLANK";
+        case XXDECOMPILER_IL_NODE_COMMENT: return "COMMENT";
+        case XXDECOMPILER_IL_NODE_DIRECTIVE: return "DIRECTIVE";
+        case XXDECOMPILER_IL_NODE_LABEL: return "LABEL";
+        case XXDECOMPILER_IL_NODE_STATEMENT: return "STMT";
+        case XXDECOMPILER_IL_NODE_BLOCK_OPEN: return "OPEN";
+        case XXDECOMPILER_IL_NODE_BLOCK_CLOSE: return "CLOSE";
+        default: return "?";
+    }
+}
+
+cxpd_status cxpd_unit_il(cxpd_input *input, size_t index, cxpd_text *out)
+{
+    cxpd_unit *unit;
+    xxdecompiler_options options;
+    xxdecompiler_result result;
+    xxdecompiler_il *il = NULL;
+    xxdecompiler_status status;
+    xxdecompiler_mode mode;
+    const uint8_t *bytes;
+    uint8_t *whole = NULL;
+    size_t size = 0, i, n;
+    int marshal = 0;
+    char error[256], release[16];
+    if (!input || index >= input->count) return CXPD_INVALID;
+    unit = &input->units[index];
+    (void)cxpd_unit_load(input, index, error, sizeof(error));
+    cxpd_release_text(unit->release, release, sizeof(release));
+    mode = il_mode(unit->release);
+    if (input->kind == CXPD_INPUT_ARCHIVE) {
+        cxpd_text_puts(out, "# IL is not available for archive members: the library gives no member bytes.\n");
+        return CXPD_INPUT_ERROR;
+    }
+    if (mode == XXDECOMPILER_MODE_INVALID || !xxdecompiler_mode_enabled(mode)) {
+        cxpd_text_printf(out, "# IL: no xxdecompiler mode for Python %s.\n", release);
+        return CXPD_INPUT_ERROR;
+    }
+    bytes = cxpd__unit_bytes(input, index, &size, &marshal);
+    if (!bytes) {
+        cxpd_text_puts(out, "# IL: the unit's bytes cannot be read.\n");
+        return CXPD_INPUT_ERROR;
+    }
+    if (marshal) {
+        /* a .pyc header in front of the bare code object (3.7+ layout) */
+        size_t header = unit->release >= XXBYTE_PYTHON_MODE(3, 7) ? 16 : unit->release >= XXBYTE_PYTHON_MODE(3, 3) ? 12 : 8;
+        whole = (uint8_t *)calloc(size + header, 1);
+        if (!whole) return CXPD_NO_MEMORY;
+        whole[0] = (uint8_t)(unit->magic & 0xFF);
+        whole[1] = (uint8_t)(unit->magic >> 8);
+        whole[2] = '\r';
+        whole[3] = '\n';
+        memcpy(whole + header, bytes, size);
+        bytes = whole;
+        size += header;
+    }
+    memset(&options, 0, sizeof(options));
+    memset(&result, 0, sizeof(result));
+    status = xxdecompiler_decompile_to_il(bytes, size, mode, &options, &il, &result);
+    free(whole);
+    if (status != XXDECOMPILER_OK || !il) {
+        cxpd_text_printf(out, "# IL (%s): %s%s%s\n", xxdecompiler_mode_name(mode), xxdecompiler_status_string(status != XXDECOMPILER_OK ? status : result.status),
+                         result.diagnostic[0] ? ": " : "", result.diagnostic);
+        xxdecompiler_result_free(&result);
+        return CXPD_INPUT_ERROR;
+    }
+    n = xxdecompiler_il_function_count(il);
+    cxpd_text_printf(out, "# xxdecompiler IL, mode %s, %zu function%s, %s\n", xxdecompiler_mode_name(mode), n, n == 1 ? "" : "s",
+                     xxdecompiler_il_complete(il) ? "complete" : "incomplete");
+    for (i = 0; i < n; ++i) {
+        const xxdecompiler_il_function *f = xxdecompiler_il_function_at(il, i);
+        size_t k;
+        cxpd_text_printf(out, "\n# function %s%s%s: %s%s%s, %zu nodes\n", f->owner ? f->owner : "", f->owner ? "." : "", f->name ? f->name : "?",
+                         xxdecompiler_status_string(f->status), f->complete ? ", complete" : "", f->diagnostic[0] ? "" : "", f->node_count);
+        if (f->diagnostic[0]) cxpd_text_printf(out, "# diagnostic: %s\n", f->diagnostic);
+        for (k = 0; k < f->node_count; ++k) {
+            const xxdecompiler_il_node *node = &f->nodes[k];
+            cxpd_text_printf(out, "%-9s%c%3u| %.*s\n", il_kind_name(node->kind), (node->flags & XXDECOMPILER_IL_NODE_FLAG_FALLBACK) ? 'F' : ' ', (unsigned)node->indent,
+                             (int)node->text_size, node->text ? node->text : "");
+        }
+    }
+    xxdecompiler_il_free(il);
+    xxdecompiler_result_free(&result);
+    return CXPD_OK;
+}
+
+cxpd_status cxpd_unit_xxbyte_listing(cxpd_input *input, size_t index, cxpd_text *out)
+{
+    const uint8_t *bytes;
+    size_t size = 0;
+    int marshal = 0;
+    xx_buf_t buf;
+    xxbyte_status status;
+    if (!input || index >= input->count) return CXPD_INVALID;
+    if (input->kind == CXPD_INPUT_ARCHIVE) return cxpd_disassemble(input, index, SIZE_MAX, out);
+    bytes = cxpd__unit_bytes(input, index, &size, &marshal);
+    if (!bytes || marshal) return cxpd_disassemble(input, index, SIZE_MAX, out);
+    xx_buf_init(&buf);
+    status = xxbyte_disasm_file(XXBYTE_FAMILY_PYTHON, XXBYTE_MODE_AUTO, bytes, size, 0, &buf);
+    cxpd_text_printf(out, "# xxbyte_disasm_file (%s)\n", xxbyte_status_string(status));
+    if (buf.data) cxpd_text_append(out, buf.data, buf.size);
+    xx_buf_free(&buf);
+    return status == XXBYTE_STATUS_OK ? CXPD_OK : CXPD_INPUT_ERROR;
 }
