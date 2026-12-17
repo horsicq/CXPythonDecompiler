@@ -16,6 +16,7 @@
 #include "elements.h"
 
 #include <xxwidgets/xxwidgets_forms.h>
+#include <xxwidgets/xxwidgets_recent_files.h>
 #include <xxwidgets/xxwidgets_codeview.h>
 #include <xxwidgets/codeview/xxwidgets_code_python.h>
 
@@ -74,7 +75,10 @@ enum {
     ACT_GO_DEFINITION,
     ACT_NEXT_REFERENCE,
     ACT_ELEMENT_ROW,   /* Elements table row activated */
-    ACT_REVERT
+    ACT_REVERT,
+    ACT_RECENT_DIALOG, /* the Recent files list (Ctrl+R; the terminal's way in) */
+    ACT_RECENT_CLEAR,
+    ACT_RECENT_FIRST = 1000 /* ACT_RECENT_FIRST + i opens recent file i */
 };
 
 enum { TAB_SOURCE = 0, TAB_IL, TAB_DISASM, TAB_ELEMENTS, TAB_INFO, TAB_SYMBOLS, TAB_COUNT };
@@ -130,6 +134,8 @@ typedef struct ui_state {
     char highlight_guid[CXPD_GUID_SIZE];
     int menu_x, menu_y;
     size_t edits;                       /* edits made in this session (status) */
+    xxwidgets_recent_files *recent;     /* most recent first; NULL in smoke tests */
+    char recent_path[4096];             /* where it is kept ("" not kept) */
 } ui_state;
 
 static void set_status(ui_state *ui, const char *format, ...)
@@ -1242,6 +1248,48 @@ static void close_input(ui_state *ui)
     invalidate_views(ui);
 }
 
+/* ---------------------------------------------------------- recent files */
+
+static void apply_menu(ui_state *ui);
+
+/* The list is kept in the per-user recent_files.txt, or the file named by
+ * CXPYTHONDECOMPILER_RECENT_FILES (tests point it at a scratch file). */
+static void load_recent(ui_state *ui)
+{
+    const char *override = getenv("CXPYTHONDECOMPILER_RECENT_FILES");
+    if (xxwidgets_recent_files_create(10, &ui->recent) != XXWIDGETS_OK) return;
+    if (override && *override) snprintf(ui->recent_path, sizeof(ui->recent_path), "%s", override);
+    else if (xxwidgets_recent_files_default_path("CXPythonDecompiler", ui->recent_path, sizeof(ui->recent_path)) != XXWIDGETS_OK)
+        ui->recent_path[0] = 0;
+    if (ui->recent_path[0]) (void)xxwidgets_recent_files_load(ui->recent, ui->recent_path);
+}
+
+static void save_recent(ui_state *ui)
+{
+    if (ui->recent && ui->recent_path[0]) (void)xxwidgets_recent_files_save(ui->recent, ui->recent_path);
+    apply_menu(ui);
+}
+
+/* A file or folder that opened goes to the top, as an absolute path (bare
+ * marshal blobs need --magic, so they are not remembered). */
+static void remember_recent(ui_state *ui, const char *path, uint32_t magic)
+{
+    char *absolute = NULL;
+    if (!ui->recent || magic) return;
+#ifdef _WIN32
+    {
+        char full[4096];
+        if (_fullpath(full, path, sizeof(full))) absolute = copy_string(full);
+    }
+#else
+    absolute = realpath(path, NULL);
+#endif
+    if (xxwidgets_recent_files_add(ui->recent, absolute ? absolute : path) == XXWIDGETS_OK) save_recent(ui);
+    free(absolute);
+}
+
+static void open_recent(ui_state *ui, size_t index);
+
 static int open_input(ui_state *ui, const char *path)
 {
     char error[1024];
@@ -1279,6 +1327,7 @@ static int open_input(ui_state *ui, const char *path)
         if (cxpd_unit_count(input) == 1 && first != SIZE_MAX) (void)xxwidgets_treeview_set_expanded(ui->tree, first, 1);
         select_node(ui, 0, 0);
     } else set_status(ui, "%s: no Python units found", path);
+    remember_recent(ui, path, ui->magic);
     return 1;
 }
 
@@ -1695,10 +1744,32 @@ static void on_event(xxwidgets_app *app, const xxwidgets_event *e, void *user)
     }
 }
 
+/* Opens recent file `index`; one that no longer opens leaves the list. */
+static void open_recent(ui_state *ui, size_t index)
+{
+    const char *entry = ui->recent ? xxwidgets_recent_files_get(ui->recent, index) : NULL;
+    char *path = entry ? copy_string(entry) : NULL;
+    if (!path) return;
+    ui->magic = 0;
+    if (!open_input(ui, path)) {
+        char *status = control_text(ui->status);
+        (void)xxwidgets_recent_files_remove(ui->recent, index);
+        save_recent(ui);
+        set_status(ui, "Removed from recent files: %s", status && *status ? status : "it cannot be opened");
+        free(status);
+    }
+    free(path);
+}
+
 static void run_pending(ui_state *ui)
 {
     int act = ui->pending;
     ui->pending = ACT_NONE;
+    if (act >= ACT_RECENT_FIRST) {
+        size_t index = ui->recent ? xxwidgets_recent_files_menu_index(ui->recent, ACT_RECENT_FIRST, act) : SIZE_MAX;
+        if (index != SIZE_MAX) open_recent(ui, index);
+        return;
+    }
     switch (act) {
         case ACT_OPEN_FILE:
         case ACT_OPEN_FOLDER: {
@@ -1711,6 +1782,25 @@ static void run_pending(ui_state *ui)
             }
             break;
         }
+        case ACT_RECENT_DIALOG:
+            if (ui->recent) {
+                char path[4096];
+                xxwidgets_recent_files_outcome outcome = XXWIDGETS_RECENT_FILES_CANCELLED;
+                if (xxwidgets_recent_files_dialog(ui->window, ui->recent, path, sizeof(path), &outcome) != XXWIDGETS_OK) break;
+                if (outcome == XXWIDGETS_RECENT_FILES_CHOSEN) open_recent(ui, 0); /* the dialog moved it to the top */
+                else if (outcome == XXWIDGETS_RECENT_FILES_CLEARED) {
+                    save_recent(ui);
+                    set_status(ui, "Recent files cleared.");
+                }
+            }
+            break;
+        case ACT_RECENT_CLEAR:
+            if (ui->recent) {
+                xxwidgets_recent_files_clear(ui->recent);
+                save_recent(ui);
+                set_status(ui, "Recent files cleared.");
+            }
+            break;
         case ACT_LOAD: {
             char *path = ui->pending_path ? ui->pending_path : control_text(ui->path);
             ui->pending_path = NULL;
@@ -1786,6 +1876,59 @@ static void run_pending(ui_state *ui)
     }
 }
 
+static const xxwidgets_menu_item main_menu[] = {
+    {"File", "Open file...\tCtrl+O", ACT_OPEN_FILE, 1},
+    {"File", "Open folder...\tCtrl+Shift+O", ACT_OPEN_FOLDER, 1},
+    {"File", "Reload\tF5", ACT_RELOAD, 1},
+    {"File", NULL, 0, 0},
+    {"File", "Recent files...\tCtrl+R", ACT_RECENT_DIALOG, 1}, /* the list follows */
+    {"File", NULL, 0, 0},
+    {"File", "Save source as...\tCtrl+S", ACT_SAVE, 1},
+    {"File", "Save all...\tCtrl+Shift+S", ACT_SAVE_ALL, 1},
+    {"File", NULL, 0, 0},
+    {"File", "Quit\tCtrl+Q", ACT_QUIT, 1},
+    {"Edit", "Copy line\tCtrl+L", ACT_COPY_LINE, 1},
+    {"Edit", "Copy selection or view\tCtrl+Shift+C", ACT_COPY_VIEW, 1},
+    {"Edit", NULL, 0, 0},
+    {"Edit", "Find\tCtrl+F", ACT_FIND, 1},
+    {"Edit", "Find next\tF3", ACT_FIND_NEXT, 1},
+    {"View", "Python\tAlt+1", ACT_TAB_SOURCE, 1},
+    {"View", "IL (xxdecompiler)\tAlt+2", ACT_TAB_IL, 1},
+    {"View", "Disassembly (xxbyte)\tAlt+3", ACT_TAB_DISASM, 1},
+    {"View", "Elements\tAlt+4", ACT_TAB_ELEMENTS, 1},
+    {"View", "Info\tAlt+5", ACT_TAB_INFO, 1},
+    {"View", "Symbols\tAlt+6", ACT_TAB_SYMBOLS, 1},
+    {"Element", "Element menu\tCtrl+E", ACT_ELEMENT_MENU, 1},
+    {"Element", "Info\tCtrl+I", ACT_ELEMENT_INFO, 1},
+    {"Element", "Go to definition\tF12", ACT_GO_DEFINITION, 1},
+    {"Element", "Next reference\tShift+F12", ACT_NEXT_REFERENCE, 1},
+    {"Element", NULL, 0, 0},
+    {"Element", "Rename...\tF2", ACT_RENAME, 1},
+    {"Element", "Change type...\tCtrl+T", ACT_SET_TYPE, 1},
+    {"Element", "Add parameter...\tCtrl+Shift+P", ACT_ADD_PARAMETER, 1},
+    {"Element", NULL, 0, 0},
+    {"Element", "Revert edits of the unit", ACT_REVERT, 1},
+    {"Help", "About\tF1", ACT_ABOUT, 1},
+};
+
+/* The window menu: main_menu with the recent files after "Recent files..."
+ * (rebuilt when the list changes). The terminal has no menu bar. */
+static void apply_menu(ui_state *ui)
+{
+    enum { MAIN = sizeof(main_menu) / sizeof(main_menu[0]) };
+    xxwidgets_menu_item items[MAIN + XXWIDGETS_RECENT_FILES_MAX_LIMIT + 2];
+    static char labels[XXWIDGETS_RECENT_FILES_LABELS_SIZE];
+    size_t i, n = 0;
+    if (!ui->window || ui->backend == XXWIDGETS_BACKEND_TUI || ui->smoke) return;
+    for (i = 0; i < MAIN; ++i) {
+        items[n++] = main_menu[i];
+        if (main_menu[i].action == ACT_RECENT_DIALOG && ui->recent)
+            n += xxwidgets_recent_files_menu_items(ui->recent, "File", ACT_RECENT_FIRST, ACT_RECENT_CLEAR, items + n, XXWIDGETS_RECENT_FILES_MAX_LIMIT + 2,
+                                                   labels, sizeof(labels));
+    }
+    (void)xxwidgets_window_set_menu(ui->window, items, n);
+}
+
 static int create_ui(ui_state *ui, int columns, int rows)
 {
     xxwidgets_config config;
@@ -1799,39 +1942,7 @@ static int create_ui(ui_state *ui, int columns, int rows)
         {"Alt+3", ACT_TAB_DISASM},       {"Alt+4", ACT_TAB_ELEMENTS},       {"Alt+5", ACT_TAB_INFO},      {"Alt+6", ACT_TAB_SYMBOLS},
         {"F1", ACT_ABOUT},               {"F2", ACT_RENAME},                {"F12", ACT_GO_DEFINITION},   {"Shift+F12", ACT_NEXT_REFERENCE},
         {"Ctrl+I", ACT_ELEMENT_INFO},    {"Ctrl+T", ACT_SET_TYPE},          {"Ctrl+Shift+P", ACT_ADD_PARAMETER}, {"Ctrl+E", ACT_ELEMENT_MENU},
-        {"Shift+F10", ACT_ELEMENT_MENU}};
-    static const xxwidgets_menu_item menu[] = {
-        {"File", "Open file...\tCtrl+O", ACT_OPEN_FILE, 1},
-        {"File", "Open folder...\tCtrl+Shift+O", ACT_OPEN_FOLDER, 1},
-        {"File", "Reload\tF5", ACT_RELOAD, 1},
-        {"File", NULL, 0, 0},
-        {"File", "Save source as...\tCtrl+S", ACT_SAVE, 1},
-        {"File", "Save all...\tCtrl+Shift+S", ACT_SAVE_ALL, 1},
-        {"File", NULL, 0, 0},
-        {"File", "Quit\tCtrl+Q", ACT_QUIT, 1},
-        {"Edit", "Copy line\tCtrl+L", ACT_COPY_LINE, 1},
-        {"Edit", "Copy selection or view\tCtrl+Shift+C", ACT_COPY_VIEW, 1},
-        {"Edit", NULL, 0, 0},
-        {"Edit", "Find\tCtrl+F", ACT_FIND, 1},
-        {"Edit", "Find next\tF3", ACT_FIND_NEXT, 1},
-        {"View", "Python\tAlt+1", ACT_TAB_SOURCE, 1},
-        {"View", "IL (xxdecompiler)\tAlt+2", ACT_TAB_IL, 1},
-        {"View", "Disassembly (xxbyte)\tAlt+3", ACT_TAB_DISASM, 1},
-        {"View", "Elements\tAlt+4", ACT_TAB_ELEMENTS, 1},
-        {"View", "Info\tAlt+5", ACT_TAB_INFO, 1},
-        {"View", "Symbols\tAlt+6", ACT_TAB_SYMBOLS, 1},
-        {"Element", "Element menu\tCtrl+E", ACT_ELEMENT_MENU, 1},
-        {"Element", "Info\tCtrl+I", ACT_ELEMENT_INFO, 1},
-        {"Element", "Go to definition\tF12", ACT_GO_DEFINITION, 1},
-        {"Element", "Next reference\tShift+F12", ACT_NEXT_REFERENCE, 1},
-        {"Element", NULL, 0, 0},
-        {"Element", "Rename...\tF2", ACT_RENAME, 1},
-        {"Element", "Change type...\tCtrl+T", ACT_SET_TYPE, 1},
-        {"Element", "Add parameter...\tCtrl+Shift+P", ACT_ADD_PARAMETER, 1},
-        {"Element", NULL, 0, 0},
-        {"Element", "Revert edits of the unit", ACT_REVERT, 1},
-        {"Help", "About\tF1", ACT_ABOUT, 1},
-    };
+        {"Shift+F10", ACT_ELEMENT_MENU}, {"Ctrl+R", ACT_RECENT_DIALOG}};
     xxwidgets_rect rect = {0, 0, columns, rows};
     int i;
 #define MAKE(var, kind, text)                                                                                        \
@@ -1883,9 +1994,10 @@ static int create_ui(ui_state *ui, int columns, int rows)
     if (xxwidgets_table_create(ui->window, (xxwidgets_rect){1, 1, 20, 5}, symbol_titles, SYMBOL_COLUMNS, &ui->views[TAB_SYMBOLS]) != XXWIDGETS_OK) return 0;
     if (xxwidgets_table_create(ui->window, (xxwidgets_rect){1, 1, 20, 5}, element_titles, ELEMENT_COLUMNS, &ui->views[TAB_ELEMENTS]) != XXWIDGETS_OK) return 0;
     if (xxwidgets_widget_create(ui->app, ui->window, XXWIDGETS_LABEL, "", (xxwidgets_rect){1, rows - 1, columns - 2, 1}, &ui->status) != XXWIDGETS_OK) return 0;
+    if (!ui->smoke) load_recent(ui);
     (void)xxwidgets_window_set_shortcuts(ui->window, shortcuts, sizeof(shortcuts) / sizeof(shortcuts[0]));
     if (ui->backend != XXWIDGETS_BACKEND_TUI) {
-        (void)xxwidgets_window_set_menu(ui->window, menu, sizeof(menu) / sizeof(menu[0]));
+        apply_menu(ui);
         (void)xxwidgets_window_set_accept_file_drops(ui->window, 1);
     }
     for (i = 0; i < TAB_COUNT; ++i) ui->shown_unit[i] = ui->shown_code[i] = SIZE_MAX;
@@ -1910,7 +2022,7 @@ static void print_help(const char *name)
            "  --smoke-find TEXT   with --smoke-test: Find TEXT in the Source view\n"
            "  --version, --help\n"
            "Keys: Ctrl+O open, Ctrl+Shift+O folder, F5 reload, Ctrl+S save source,\n"
-           "      Ctrl+Shift+S save all, Alt+1..6 Python/IL/Disassembly/Elements/Info/Symbols,\n"
+           "      Ctrl+Shift+S save all, Ctrl+R recent files, Alt+1..6 Python/IL/Disassembly/Elements/Info/Symbols,\n"
            "      Ctrl+F find, F3 next, Ctrl+L copy line, Ctrl+Shift+C copy view, F1 about,\n"
            "      Ctrl+Q quit.\n"
            "Elements (Python view): the name at the caret and all its references are\n"
@@ -2529,6 +2641,7 @@ done:
     free(ui.dis_addresses);
     free(ui.tokens);
     free(ui.row_elements);
+    xxwidgets_recent_files_destroy(ui.recent);
     if (ui.window) (void)xxwidgets_widget_destroy(ui.window);
     if (ui.app) (void)xxwidgets_app_destroy(ui.app);
     return result;
