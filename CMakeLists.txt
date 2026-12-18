@@ -1,5 +1,14 @@
 cmake_minimum_required(VERSION 3.21)
-project(CXPythonDecompiler VERSION 0.1.0 DESCRIPTION "Python bytecode decompiler: console, terminal and native viewer" LANGUAGES C)
+# release_version.txt is shared by the programs and packaging scripts.
+file(READ "${CMAKE_CURRENT_LIST_DIR}/release_version.txt" _cxpkg_release_version)
+# Match the entire raw file before trimming, so scripts reading its first line
+# see the same version. Components use canonical decimal spelling.
+if(NOT "${_cxpkg_release_version}" MATCHES "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(\r?\n)?$")
+    message(FATAL_ERROR "release_version.txt must contain only MAJOR.MINOR.PATCH with an optional final newline and no leading zeros")
+endif()
+string(STRIP "${_cxpkg_release_version}" _cxpkg_release_version)
+
+project(CXPythonDecompiler VERSION ${_cxpkg_release_version} DESCRIPTION "Python bytecode decompiler: console, terminal and native viewer" LANGUAGES C)
 
 include(CTest)
 include(GNUInstallDirs)
@@ -202,17 +211,31 @@ if(CXPYTHONDECOMPILER_BUILD_TUI OR CXPYTHONDECOMPILER_BUILD_GUI)
     endif()
 endif()
 
+include(packaging/icons.cmake)
+
 install(TARGETS ${_cxpd_frontends}
     RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
     BUNDLE DESTINATION .)
 install(FILES README.md LICENSE
     DESTINATION "${CMAKE_INSTALL_DATADIR}/doc/CXPythonDecompiler")
 foreach(_lib xxdecompiler xxbyte xxdemangle xxfclib xxsymbols)
-    if(EXISTS "${_cxpd_dependencies}/${_lib}/LICENSE")
-        install(FILES "${_cxpd_dependencies}/${_lib}/LICENSE"
+    if(_lib STREQUAL "xxdecompiler")
+        set(_cxpkg_license_dir "${XXDECOMPILER_SOURCE_DIR}")
+    elseif(_lib STREQUAL "xxbyte")
+        set(_cxpkg_license_dir "${XXDECOMPILER_XXBYTE_SOURCE_DIR}")
+    elseif(_lib STREQUAL "xxfclib")
+        set(_cxpkg_license_dir "${XXDECOMPILER_XXFCLIB_SOURCE_DIR}")
+    elseif(_lib STREQUAL "xxsymbols")
+        set(_cxpkg_license_dir "${XXSYMBOLS_SOURCE_DIR}")
+    else()
+        get_filename_component(_cxpkg_license_dir "${XXDECOMPILER_SOURCE_DIR}/../${_lib}" ABSOLUTE)
+    endif()
+    if(EXISTS "${_cxpkg_license_dir}/LICENSE")
+        install(FILES "${_cxpkg_license_dir}/LICENSE"
             DESTINATION "${CMAKE_INSTALL_DATADIR}/CXPythonDecompiler/licenses" RENAME ${_lib}-LICENSE)
     endif()
 endforeach()
+unset(_cxpkg_license_dir)
 if(CXPYTHONDECOMPILER_BUILD_TUI OR CXPYTHONDECOMPILER_BUILD_GUI)
     install(FILES "${XXWIDGETS_SOURCE_DIR}/LICENSE"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/CXPythonDecompiler/licenses" RENAME xxwidgets-LICENSE)
@@ -249,6 +272,14 @@ if(BUILD_TESTING)
                 "${CXPYTHONDECOMPILER_FIXTURES}" "${CMAKE_BINARY_DIR}/tests/cli")
             set_tests_properties(cxpythondecompiler.cli PROPERTIES TIMEOUT 300)
         endif()
+        # --table Markdown tables of --list/--symbols/--lines/--info against --json,
+        # exit codes, truncated and damaged copies.
+        if(EXISTS "${CXPYTHONDECOMPILER_PYTHON}" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/private_tests/tables.py")
+            add_test(NAME cxpythondecompiler.tables COMMAND "${CXPYTHONDECOMPILER_PYTHON}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/private_tests/tables.py" "$<TARGET_FILE:CXPythonDecompiler>"
+                "${CXPYTHONDECOMPILER_FIXTURES}" "${CMAKE_BINARY_DIR}/tests/tables")
+            set_tests_properties(cxpythondecompiler.tables PROPERTIES TIMEOUT 900)
+        endif()
         if(EXISTS "${CXPYTHONDECOMPILER_PYTHON}" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/private_tests/elements.py")
             add_test(NAME cxpythondecompiler.elements COMMAND "${CXPYTHONDECOMPILER_PYTHON}" -I -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/private_tests/elements.py" "$<TARGET_FILE:CXPythonDecompiler>"
@@ -283,3 +314,120 @@ if(BUILD_TESTING)
         endif()
     endif()
 endif()
+
+set(_cxpkg_xxfclib_dir "${XXDECOMPILER_XXFCLIB_SOURCE_DIR}")
+# Embedded format support retains these upstream notices.
+foreach(_cxpkg_notice IN ITEMS LICENSE.UNICODE LICENSE.YARA-X)
+    if(EXISTS "${_cxpkg_xxfclib_dir}/${_cxpkg_notice}")
+        install(FILES "${_cxpkg_xxfclib_dir}/${_cxpkg_notice}"
+            DESTINATION "${CMAKE_INSTALL_DATADIR}/CXPythonDecompiler/licenses/xxfclib")
+    endif()
+endforeach()
+foreach(_cxpkg_notice IN ITEMS
+    src/algo/bzip2/LICENSE.bzip2
+    src/algo/wavpack/LICENSE
+    src/algo/packmp3/COPYING
+    src/algo/packmp3/COPYING.LESSER
+    src/algo/packmp3/PROVENANCE.md
+    src/formats/archive/xpk_compressed_file/LICENSE.ancient
+    src/die_engine/audio_db/LICENSE.DIE
+    src/formats/filesystem/hfsplus/LICENSE.NetBSD
+    src/formats/filesystem/hfsplus/LICENSE.Unicode
+    src/formats/archive/cab/xx_cab_cp932.LICENSE
+    src/formats/installer/fead/ZLIB_LICENSE.txt)
+    if(EXISTS "${_cxpkg_xxfclib_dir}/${_cxpkg_notice}")
+        get_filename_component(_cxpkg_notice_subdir "${_cxpkg_notice}" DIRECTORY)
+        install(FILES "${_cxpkg_xxfclib_dir}/${_cxpkg_notice}"
+            DESTINATION "${CMAKE_INSTALL_DATADIR}/CXPythonDecompiler/licenses/xxfclib/${_cxpkg_notice_subdir}")
+    endif()
+endforeach()
+unset(_cxpkg_xxfclib_dir)
+unset(_cxpkg_notice)
+unset(_cxpkg_notice_subdir)
+
+# Bundle the MSVC release runtime with portable Windows packages.
+if(MSVC)
+    set(CMAKE_INSTALL_SYSTEM_RUNTIME_DESTINATION "${CMAKE_INSTALL_BINDIR}")
+    set(CMAKE_INSTALL_UCRT_LIBRARIES TRUE)
+    include(InstallRequiredSystemLibraries)
+endif()
+
+# ---- Packaging (CPack) ------------------------------------------------------
+# Windows: portable ZIP. Linux: TGZ, DEB and (with rpmbuild) RPM. macOS:
+# DragNDrop disk image and TGZ. The scripts in packaging/<OS> drive these.
+string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _cxpkg_processor)
+if(WIN32)
+    if(CMAKE_GENERATOR_PLATFORM)
+        string(TOLOWER "${CMAKE_GENERATOR_PLATFORM}" _cxpkg_arch)
+    elseif(CMAKE_C_COMPILER_ARCHITECTURE_ID MATCHES "^[Aa][Rr][Mm]64$")
+        set(_cxpkg_arch "arm64")
+    elseif(CMAKE_C_COMPILER_ARCHITECTURE_ID MATCHES "^[Xx]64$")
+        set(_cxpkg_arch "x64")
+    elseif(CMAKE_C_COMPILER_ARCHITECTURE_ID MATCHES "^[Xx]86$")
+        set(_cxpkg_arch "win32")
+    elseif(_cxpkg_processor MATCHES "arm64|aarch64")
+        set(_cxpkg_arch "arm64")
+    elseif(CMAKE_SIZEOF_VOID_P EQUAL 8)
+        set(_cxpkg_arch "x64")
+    else()
+        set(_cxpkg_arch "win32")
+    endif()
+    if(_cxpkg_arch STREQUAL "x64")
+        set(_cxpkg_package_suffix "win64")
+    elseif(_cxpkg_arch STREQUAL "arm64")
+        set(_cxpkg_package_suffix "winarm64")
+    else()
+        set(_cxpkg_package_suffix "win32")
+    endif()
+    set(CPACK_GENERATOR "ZIP")
+    set(CPACK_PACKAGE_FILE_NAME
+        "cxpythondecompiler_${_cxpkg_package_suffix}_portable_${PROJECT_VERSION}")
+    unset(_cxpkg_arch)
+    unset(_cxpkg_package_suffix)
+elseif(APPLE)
+    if("arm64" IN_LIST CMAKE_OSX_ARCHITECTURES AND "x86_64" IN_LIST CMAKE_OSX_ARCHITECTURES)
+        set(_cxpkg_processor "universal2")
+    elseif(CMAKE_OSX_ARCHITECTURES)
+        string(JOIN "-" _cxpkg_processor ${CMAKE_OSX_ARCHITECTURES})
+    endif()
+    set(CPACK_GENERATOR "DragNDrop;TGZ")
+    set(CPACK_PACKAGE_FILE_NAME
+        "cxpythondecompiler_macos_${_cxpkg_processor}_${PROJECT_VERSION}")
+    set(CPACK_DMG_VOLUME_NAME "CXPythonDecompiler ${PROJECT_VERSION}")
+else()
+    set(CPACK_GENERATOR "TGZ;DEB")
+    find_program(_cxpkg_rpmbuild rpmbuild)
+    if(_cxpkg_rpmbuild)
+        list(APPEND CPACK_GENERATOR "RPM")
+    endif()
+    unset(_cxpkg_rpmbuild CACHE)
+    set(CPACK_PACKAGE_FILE_NAME
+        "cxpythondecompiler_linux_${_cxpkg_processor}_${PROJECT_VERSION}")
+endif()
+unset(_cxpkg_processor)
+
+set(CPACK_PACKAGE_NAME "cxpythondecompiler")
+set(CPACK_PACKAGE_VENDOR "hors")
+set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY
+    "CXPythonDecompiler - Python bytecode decompiler: console, terminal and native viewer")
+set(CPACK_PACKAGE_HOMEPAGE_URL "https://github.com/horsicq")
+set(CPACK_PACKAGE_CONTACT "hors <horsicq@gmail.com>")
+set(CPACK_PACKAGE_INSTALL_DIRECTORY "CXPythonDecompiler")
+set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")
+set(CPACK_RESOURCE_FILE_README "${CMAKE_CURRENT_SOURCE_DIR}/README.md")
+if(MSVC)
+    # Keep MSVC executables intact; a host GNU strip may rewrite PE headers.
+    set(CPACK_STRIP_FILES OFF)
+else()
+    set(CPACK_STRIP_FILES ON)
+endif()
+set(CPACK_DEBIAN_PACKAGE_SECTION "devel")
+set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
+set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
+set(CPACK_RPM_PACKAGE_LICENSE "MIT")
+set(CPACK_RPM_PACKAGE_GROUP "Development/Tools")
+set(CPACK_RPM_FILE_NAME RPM-DEFAULT)
+set(CPACK_SOURCE_GENERATOR "TGZ")
+set(CPACK_SOURCE_IGNORE_FILES "/build/;/\\.git/;/release/;__pycache__")
+include(CPack)

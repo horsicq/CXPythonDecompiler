@@ -38,6 +38,8 @@ cxpythondecompiler [OPTIONS] INPUT...
 | `--line2addr LINE...` | source line -> address ranges |
 | `--line-comments` | add original line numbers as comments to the source |
 | `--json` | JSON output for `--list`, `--info`, `--symbols`, `--lines` |
+| `--table` | Markdown tables for `--list`, `--info`, `--symbols`, `--lines`: a `###` heading per unit (per code object for `--lines`), a header row, a `\|---\|---:\|` row, one row per item and `Rows: N` |
+| `--plain` | the space-aligned listings (the default; scripts parse them) |
 | `--magic N` | treat the input as a bare marshal blob |
 | `-q` | only report units that are not proven |
 
@@ -107,6 +109,8 @@ Options `CXPYTHONDECOMPILER_BUILD_CONSOLE`, `_GUI`, `_TUI` (all ON).
 
 `ctest` runs the core, console and GUI tests on real compiled files for Python
 3.10-3.13, and checks line tables against CPython's own `co_positions()`.
+`private_tests/tables.py` checks every `--table` listing against `--json` (row
+counts, cells, exit codes) and runs damaged copies.
 `private_tests/gui.py GUI FIXTURES WORK --all` smoke-tests every fixture file.
 The TUI has no automated test on Windows (it needs a real console).
 

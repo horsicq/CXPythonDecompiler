@@ -34,6 +34,7 @@ typedef struct cli_options {
     const char *disasm_name, *info_name, *lines_name;
     uint32_t magic;
     int list, disasm, info, json, line_comments, quiet;
+    int table; /* --table: Markdown tables for --list, --info, --symbols, --lines */
     int symbols, lines, addr2line, line2addr;
     uint64_t *queries; /* --addr2line offsets / --line2addr lines */
     size_t query_count;
@@ -57,6 +58,7 @@ typedef struct cli_state {
     int exit_code;
     int stdout_failed;
     size_t named_found;
+    size_t tables; /* --table: headings printed (blank line between tables) */
 } cli_state;
 
 static void help(FILE *stream)
@@ -84,6 +86,10 @@ static void help(FILE *stream)
             "                     (decimal or 0x hex) in one .pyc unit\n"
             "  --line2addr LINE...    bytecode offset ranges of source lines in one .pyc unit\n"
             "  --json             JSON for --list, --info, --symbols and --lines\n"
+            "  --table            Markdown tables for --list, --info, --symbols and --lines: a\n"
+            "                     heading line, a header row, a |---|---:| row, one row per item\n"
+            "                     ('|' escaped as \\|) and a 'Rows: N' line\n"
+            "  --plain            space-aligned columns for those listings (the default)\n"
             "  --magic N          bare marshal input with CPython magic N (e.g. 3571 for 3.13)\n"
             "  --line-comments    add the decompiler's original line metadata comments to the\n"
             "                     source (formerly --lines)\n"
@@ -191,6 +197,8 @@ static int parse(int argc, char **argv, cli_options *options)
         } else if (!strncmp(arg, "--output=", 9)) options->output = arg + 9;
         else if (!strcmp(arg, "--list")) options->list = 1;
         else if (!strcmp(arg, "--json")) options->json = 1;
+        else if (!strcmp(arg, "--table") || !strcmp(arg, "--markdown")) options->table = 1;
+        else if (!strcmp(arg, "--plain")) options->table = 0;
         else if (!strcmp(arg, "--line-comments")) options->line_comments = 1;
         else if (!strcmp(arg, "--symbols")) options->symbols = 1;
         else if (!strcmp(arg, "--lines")) options->lines = 1;
@@ -283,6 +291,14 @@ static int parse(int argc, char **argv, cli_options *options)
         fputs("cxpythondecompiler: --element-info and edits take one input\n", stderr);
         return -1;
     }
+    if (options->table && options->json) {
+        fputs("cxpythondecompiler: choose one of --table and --json\n", stderr);
+        return -1;
+    }
+    if (options->table && !options->list && !options->info && !options->symbols && !options->lines) {
+        fputs("cxpythondecompiler: --table applies to --list, --info, --symbols and --lines\n", stderr);
+        return -1;
+    }
     if (options->lines && options->output) {
         fputs("cxpythondecompiler: --lines lists line rows; for line comments in written sources use --line-comments\n", stderr);
         return -1;
@@ -315,6 +331,120 @@ static void print_text(cli_state *state, cxpd_text *text)
         worse(state, EXIT_PARTIAL);
     }
     write_stdout(state, text->data ? text->data : "", text->size);
+}
+
+/* ---------------------------------------------------- Markdown tables */
+
+/* Length of a valid UTF-8 sequence at p (0 when invalid). */
+static size_t md_utf8_length(const unsigned char *p)
+{
+    if (p[0] < 0x80) return 1;
+    if (p[0] >= 0xC2 && p[0] <= 0xDF) return (p[1] & 0xC0) == 0x80 ? 2 : 0;
+    if (p[0] >= 0xE0 && p[0] <= 0xEF) {
+        if ((p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80) return 0;
+        if ((p[0] == 0xE0 && p[1] < 0xA0) || (p[0] == 0xED && p[1] > 0x9F)) return 0;
+        return 3;
+    }
+    if (p[0] >= 0xF0 && p[0] <= 0xF4) {
+        if ((p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80 || (p[3] & 0xC0) != 0x80) return 0;
+        if ((p[0] == 0xF0 && p[1] < 0x90) || (p[0] == 0xF4 && p[1] > 0x8F)) return 0;
+        return 4;
+    }
+    return 0;
+}
+
+/* One cell: '|' as "\|", '\' as "\\", \n \r \t, other control characters
+ * and bytes that are not UTF-8 as \xNN (the xxformatviewer escaping). */
+static void md_cell(cxpd_text *out, const char *text)
+{
+    const unsigned char *p = (const unsigned char *)(text ? text : ""), *run = p;
+    cxpd_text_puts(out, " ");
+    while (*p) {
+        unsigned char c = *p;
+        size_t length = md_utf8_length(p);
+        if (length && c != '|' && c != '\\' && c >= 0x20 && c != 0x7F) {
+            p += length;
+            continue;
+        }
+        cxpd_text_append(out, (const char *)run, (size_t)(p - run));
+        if (c == '|') cxpd_text_puts(out, "\\|");
+        else if (c == '\\') cxpd_text_puts(out, "\\\\");
+        else if (c == '\n') cxpd_text_puts(out, "\\n");
+        else if (c == '\r') cxpd_text_puts(out, "\\r");
+        else if (c == '\t') cxpd_text_puts(out, "\\t");
+        else cxpd_text_printf(out, "\\x%02X", (unsigned)c);
+        run = ++p;
+    }
+    cxpd_text_append(out, (const char *)run, (size_t)(p - run));
+    cxpd_text_puts(out, " |");
+}
+
+/* The header row and the separator row; align holds 'r' for right-aligned
+ * (numeric) columns, 'l' for the others, one letter a column. */
+static void md_header(cxpd_text *out, const char *const *titles, const char *align)
+{
+    size_t i, count = strlen(align);
+    cxpd_text_puts(out, "|");
+    for (i = 0; i < count; ++i) md_cell(out, titles[i]);
+    cxpd_text_puts(out, "\n|");
+    for (i = 0; i < count; ++i) cxpd_text_puts(out, align[i] == 'r' ? "---:|" : "---|");
+    cxpd_text_puts(out, "\n");
+}
+
+static void md_row(cxpd_text *out, const char *const *cells, size_t count)
+{
+    size_t i;
+    cxpd_text_puts(out, "|");
+    for (i = 0; i < count; ++i) md_cell(out, cells[i]);
+    cxpd_text_puts(out, "\n");
+}
+
+static void md_rows(cxpd_text *out, size_t rows)
+{
+    if (!rows) cxpd_text_puts(out, "No rows.\n");
+    cxpd_text_printf(out, "Rows: %zu\n", rows);
+}
+
+/* A blank line between two tables of one run. */
+static void md_separate(cli_state *state, cxpd_text *out)
+{
+    if (state->tables++) cxpd_text_puts(out, "\n");
+}
+
+/* "key\tvalue" lines (cxpd_describe) as a Field / Value table. */
+static void md_fields(cxpd_text *out, const char *text)
+{
+    static const char *const titles[] = {"Field", "Value"};
+    const char *p = text ? text : "";
+    size_t rows = 0;
+    md_header(out, titles, "ll");
+    while (*p) {
+        const char *end = strchr(p, '\n'), *tab;
+        size_t length = end ? (size_t)(end - p) : strlen(p);
+        char *line = (char *)malloc(length + 1);
+        const char *cells[2];
+        if (!line) {
+            out->failed = 1;
+            break;
+        }
+        memcpy(line, p, length);
+        line[length] = 0;
+        tab = strchr(line, '\t');
+        cells[0] = line;
+        cells[1] = "";
+        if (tab) {
+            *(char *)tab = 0;
+            cells[1] = tab + 1;
+        }
+        while (*cells[0] == ' ') ++cells[0];
+        if (length) {
+            md_row(out, cells, 2);
+            ++rows;
+        }
+        free(line);
+        p = end ? end + 1 : p + length;
+    }
+    md_rows(out, rows);
 }
 
 static int load_unit(cli_state *state, cxpd_input *input, size_t unit)
@@ -373,6 +503,45 @@ static void list_unit(cli_state *state, cxpd_input *input, size_t unit, size_t o
             cxpd_text_puts(json, "}");
         }
         cxpd_text_puts(json, "]}");
+        return;
+    }
+    if (options->table) {
+        static const char *const titles[] = {"#", "Qualname", "Name", "Parent", "Depth", "First line", "Object offset", "Code offset", "Code size"};
+        cxpd_text text;
+        cxpd_text_init(&text);
+        md_separate(state, &text);
+        if (!loaded) cxpd_text_printf(&text, "### %s (not loaded)\nError: %s\n", cxpd_unit_name(input, unit), cxpd_unit_error(input, unit));
+        else {
+            cxpd_text_printf(&text, "### %s (Python %s", cxpd_unit_name(input, unit), release);
+            if (cxpd_unit_magic(input, unit)) cxpd_text_printf(&text, ", magic %u", (unsigned)cxpd_unit_magic(input, unit));
+            cxpd_text_printf(&text, ", %zu code objects)\n", count);
+            md_header(&text, titles, "rllrrrrrr");
+            for (i = 0; i < count; ++i) {
+                const cxpd_code *code = cxpd_code_at(input, unit, i);
+                char index[24], parent[24] = "", depth[24], line[24] = "", object[24] = "", offset[24] = "", size[24] = "";
+                const char *cells[9];
+                snprintf(index, sizeof(index), "%zu", code->index);
+                if (code->parent != CXPD_NO_PARENT) snprintf(parent, sizeof(parent), "%zu", code->parent);
+                snprintf(depth, sizeof(depth), "%zu", code->depth);
+                if (code->first_line >= 0) snprintf(line, sizeof(line), "%d", (int)code->first_line);
+                if (code->object_offset != CXPD_UNKNOWN) snprintf(object, sizeof(object), "0x%X", (unsigned)code->object_offset);
+                if (code->code_offset != CXPD_UNKNOWN) snprintf(offset, sizeof(offset), "0x%X", (unsigned)code->code_offset);
+                if (code->code_size != CXPD_UNKNOWN) snprintf(size, sizeof(size), "%u", (unsigned)code->code_size);
+                cells[0] = index;
+                cells[1] = code->qualname;
+                cells[2] = code->name;
+                cells[3] = parent;
+                cells[4] = depth;
+                cells[5] = line;
+                cells[6] = object;
+                cells[7] = offset;
+                cells[8] = size;
+                md_row(&text, cells, 9);
+            }
+            md_rows(&text, count);
+        }
+        print_text(state, &text);
+        cxpd_text_free(&text);
         return;
     }
     {
@@ -469,6 +638,28 @@ static void info_unit(cli_state *state, cxpd_input *input, size_t unit, size_t o
         cxpd_text_puts(json, "}");
         return;
     }
+    if (options->table) {
+        cxpd_text text, fields;
+        cxpd_text_init(&text);
+        cxpd_text_init(&fields);
+        md_separate(state, &text);
+        cxpd_describe(input, unit, SIZE_MAX, &fields);
+        cxpd_text_printf(&text, "### %s (info)\n", cxpd_unit_name(input, unit));
+        md_fields(&text, fields.data);
+        if (code != SIZE_MAX) {
+            cxpd_text_free(&fields);
+            cxpd_text_init(&fields);
+            cxpd_describe(input, unit, code, &fields);
+            md_separate(state, &text);
+            cxpd_text_printf(&text, "### %s: %s (code object)\n", cxpd_unit_name(input, unit), cxpd_code_at(input, unit, code)->qualname);
+            md_fields(&text, fields.data);
+        }
+        if (fields.failed) text.failed = 1;
+        print_text(state, &text);
+        cxpd_text_free(&fields);
+        cxpd_text_free(&text);
+        return;
+    }
     {
         cxpd_text text;
         cxpd_text_init(&text);
@@ -561,6 +752,46 @@ static void symbols_unit(cli_state *state, cxpd_input *input, size_t unit, size_
         cxpd_text_puts(json, "]}");
         return;
     }
+    if (state->options->table) {
+        static const char *const titles[] = {"#", "Address", "End", "Size", "Qualname", "Name", "File", "First line", "Line rows", "Code"};
+        cxpd_text text;
+        cxpd_text_init(&text);
+        md_separate(state, &text);
+        if (!ready) {
+            cxpd_text_printf(&text, "### %s (no symbols)\nError: no symbols: %s\n", cxpd_unit_name(input, unit),
+                             cxpd_unit_loaded(input, unit) ? cxpd_symbols_error(input, unit) : cxpd_unit_error(input, unit));
+        } else {
+            cxpd_text_printf(&text, "### %s (%zu symbols, xxsymbols)\n", cxpd_unit_name(input, unit), count);
+            md_header(&text, titles, "rrrrlllrrr");
+            for (i = 0; i < count; ++i) {
+                const cxpd_symbol *sym = cxpd_symbol_at(input, unit, i);
+                char index[24], address[32], end[32], size[32], line[24] = "", rows[24], code[24] = "";
+                const char *cells[10];
+                snprintf(index, sizeof(index), "%zu", i);
+                snprintf(address, sizeof(address), "0x%08" PRIX64, sym->address);
+                snprintf(end, sizeof(end), "0x%08" PRIX64, sym->address + sym->size);
+                snprintf(size, sizeof(size), "%" PRIu64, sym->size);
+                if (sym->first_line >= 0) snprintf(line, sizeof(line), "%d", (int)sym->first_line);
+                snprintf(rows, sizeof(rows), "%zu", sym->line_rows);
+                if (sym->code != SIZE_MAX) snprintf(code, sizeof(code), "%zu", sym->code);
+                cells[0] = index;
+                cells[1] = address;
+                cells[2] = end;
+                cells[3] = size;
+                cells[4] = sym->qualname;
+                cells[5] = sym->name;
+                cells[6] = sym->file;
+                cells[7] = line;
+                cells[8] = rows;
+                cells[9] = code;
+                md_row(&text, cells, 10);
+            }
+            md_rows(&text, count);
+        }
+        print_text(state, &text);
+        cxpd_text_free(&text);
+        return;
+    }
     {
         cxpd_text text;
         cxpd_text_init(&text);
@@ -610,6 +841,12 @@ static void lines_unit(cli_state *state, cxpd_input *input, size_t unit, size_t 
     if (options->json) {
         json_unit_head(out, input, unit, ordinal ? state->printed_units : 0, ready);
         cxpd_text_puts(out, ",\"code_objects\":[");
+    } else if (options->table) {
+        if (!ready) {
+            md_separate(state, out);
+            cxpd_text_printf(out, "### %s (no line rows)\nError: %s\n", cxpd_unit_name(input, unit),
+                             cxpd_unit_loaded(input, unit) ? cxpd_symbols_error(input, unit) : cxpd_unit_error(input, unit));
+        }
     } else if (!ready)
         cxpd_text_printf(out, "%s: no line rows: %s\n", cxpd_unit_name(input, unit),
                          cxpd_unit_loaded(input, unit) ? cxpd_symbols_error(input, unit) : cxpd_unit_error(input, unit));
@@ -636,6 +873,32 @@ static void lines_unit(cli_state *state, cxpd_input *input, size_t unit, size_t 
                                  k ? "," : "", rows[k].start, rows[k].end, (unsigned)rows[k].line, (unsigned)rows[k].line_end, (unsigned)rows[k].column,
                                  (unsigned)rows[k].column_end, rows[k].statement ? "true" : "false");
             cxpd_text_puts(out, "]}");
+        } else if (options->table) {
+            static const char *const titles[] = {"Start", "End", "Line", "Column", "Line end", "Column end", "Statement"};
+            md_separate(state, out);
+            cxpd_text_printf(out, "### %s: %s (0x%08" PRIX64 "-0x%08" PRIX64 "; %s; %zu rows%s%s)\n", cxpd_unit_name(input, unit), s->qualname, s->address,
+                             s->address + s->size, s->file[0] ? s->file : "?", row_count, status == CXPD_SYM_OK ? "" : "; ",
+                             status == CXPD_SYM_OK ? "" : cxpd_sym_status_name(status));
+            md_header(out, titles, "rrrrrrl");
+            for (k = 0; k < row_count; ++k) {
+                char start[32], end[32], line[16], column[16], line_end[16], column_end[16];
+                const char *cells[7];
+                snprintf(start, sizeof(start), "0x%08" PRIX64, rows[k].start);
+                snprintf(end, sizeof(end), "0x%08" PRIX64, rows[k].end);
+                snprintf(line, sizeof(line), "%u", (unsigned)rows[k].line);
+                snprintf(column, sizeof(column), "%u", (unsigned)rows[k].column);
+                snprintf(line_end, sizeof(line_end), "%u", (unsigned)rows[k].line_end);
+                snprintf(column_end, sizeof(column_end), "%u", (unsigned)rows[k].column_end);
+                cells[0] = start;
+                cells[1] = end;
+                cells[2] = line;
+                cells[3] = column;
+                cells[4] = line_end;
+                cells[5] = column_end;
+                cells[6] = rows[k].statement ? "yes" : "no";
+                md_row(out, cells, 7);
+            }
+            md_rows(out, row_count);
         } else {
             cxpd_text_printf(out, "%s  0x%08" PRIX64 "-0x%08" PRIX64 "  %s: %zu rows%s%s\n", s->qualname, s->address, s->address + s->size,
                              s->file[0] ? s->file : "?", row_count, status == CXPD_SYM_OK ? "" : ", ", status == CXPD_SYM_OK ? "" : cxpd_sym_status_name(status));
