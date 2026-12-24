@@ -312,6 +312,15 @@ if(BUILD_TESTING)
         if(TEST cxpythondecompiler.gui)
             set_tests_properties(cxpythondecompiler.gui PROPERTIES TIMEOUT 120)
         endif()
+        # Every control, menu item, shortcut and dialog driven from outside, in
+        # a private window station (nothing appears on the desktop).
+        if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND EXISTS "${CXPYTHONDECOMPILER_PYTHON}"
+           AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/private_tests/gui_elements.py")
+            add_test(NAME cxpythondecompiler.gui.elements COMMAND "${CXPYTHONDECOMPILER_PYTHON}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/private_tests/gui_elements.py" "$<TARGET_FILE:CXPythonDecompilerGUI>"
+                "${CXPYTHONDECOMPILER_FIXTURES}" "${CMAKE_BINARY_DIR}/tests/gui_elements")
+            set_tests_properties(cxpythondecompiler.gui.elements PROPERTIES TIMEOUT 300)
+        endif()
     endif()
 endif()
 

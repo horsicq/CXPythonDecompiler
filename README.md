@@ -112,6 +112,9 @@ Options `CXPYTHONDECOMPILER_BUILD_CONSOLE`, `_GUI`, `_TUI` (all ON).
 `private_tests/tables.py` checks every `--table` listing against `--json` (row
 counts, cells, exit codes) and runs damaged copies.
 `private_tests/gui.py GUI FIXTURES WORK --all` smoke-tests every fixture file.
+`private_tests/gui_elements.py GUI FIXTURES WORK [STEP...]` (Windows) uses every
+control, menu item, shortcut and dialog of the GUI from outside, in a private
+window station, and fails when the GUI has an element that no step uses.
 The TUI has no automated test on Windows (it needs a real console).
 
 ## Known limits
